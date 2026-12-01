@@ -1,10 +1,10 @@
-# 000 - Readiness and health signalling
+# 158 - Readiness and health signalling
 
 Today the proxy's only health signal is `GET /livez`, which answers 200 from the management bind until the management event loops shut down after the drain.
 A probe on it cannot tell a starting, draining or broken instance from a serving one.
 This proposal adds a readiness verdict computed from the lifecycle state machines, failing closed, as `GET /readyz`, as `GET /readyz/virtual-clusters/<name>`, and as the metrics `kroxylicious_proxy_ready` and `kroxylicious_proxy_state`.
 It inventories the health facts the proxy already exports, adds the missing upstream fact, and moves the Kubernetes readiness probes to `/readyz`.
-It is one of three proposals answering the discussion on [kroxylicious#4705](https://github.com/kroxylicious/kroxylicious/issues/4705): the controlled drain ([design#PR_DRAIN](https://github.com/kroxylicious/design/pull/PR_DRAIN)) adds the instance states readiness needs while an instance is replaced, and the applied configuration identity ([design#PR_CONFIG_IDENTITY](https://github.com/kroxylicious/design/pull/PR_CONFIG_IDENTITY)) relies on this verdict to fail closed.
+It is one of three proposals answering the discussion on [kroxylicious#4705](https://github.com/kroxylicious/kroxylicious/issues/4705): the controlled drain ([design#159](https://github.com/kroxylicious/design/pull/159)) adds the instance states readiness needs while an instance is replaced, and the applied configuration identity ([design#160](https://github.com/kroxylicious/design/pull/160)) relies on this verdict to fail closed.
 
 ## Current situation
 
