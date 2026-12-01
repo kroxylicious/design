@@ -1,8 +1,8 @@
-# 000 - Applied configuration identity
+# 160 - Applied configuration identity
 
 Today a proxy instance cannot say which configuration it runs, so a fleet cannot tell whether its instances agree, and a half applied hot reload is visible only to its caller and in metrics and logs.
 This proposal adds an identity for the configuration each instance applies, a digest of a canonical form plus an optional revision, exposed as two info metrics, on `GET /configz` and in a log line.
-It is one of three proposals answering the discussion on [kroxylicious#4705](https://github.com/kroxylicious/kroxylicious/issues/4705), next to readiness and health signalling ([design#PR_READINESS](https://github.com/kroxylicious/design/pull/PR_READINESS)) and controlled drain and shutdown ([design#PR_DRAIN](https://github.com/kroxylicious/design/pull/PR_DRAIN)).
+It is one of three proposals answering the discussion on [kroxylicious#4705](https://github.com/kroxylicious/kroxylicious/issues/4705), next to readiness and health signalling ([design#158](https://github.com/kroxylicious/design/pull/158)) and controlled drain and shutdown ([design#159](https://github.com/kroxylicious/design/pull/159)).
 Receiving configuration, by push or by pull, stays with controllers under the SPI of design PR https://github.com/kroxylicious/design/pull/117 and is Future work, because the identity lets either be verified.
 
 ## Current situation
@@ -54,7 +54,7 @@ A source that reads back what each instance reports needs no reliable acknowledg
 ### Scope
 
 The proposal adds no transport: a push endpoint, a file watcher or a pull controller is a `VirtualClusterConfigController` under the SPI of design PR 117 and is Future work.
-On its own it reports and detects, design#PR_READINESS makes an instance that could not apply its configuration fail closed, and design#PR_DRAIN lets a rolling change avoid its window outside the operator.
+On its own it reports and detects, design#158 makes an instance that could not apply its configuration fail closed, and design#159 lets a rolling change avoid its window outside the operator.
 Statements about Kubernetes, Podman, systemd, HAProxy, Ansible, Prometheus and Kafka clients follow those platforms' documentation and are not verified in this repository.
 
 ### Intended and applied
@@ -65,7 +65,7 @@ The applied configuration needs no new bookkeeping: it is the intended configura
 A serving cluster always runs its section of the intended configuration, because any difference in it or in a definition it reaches would have made the change detectors replace it.
 A cluster whose add or replace failed is `stopped`, or absent from the registry when a new cluster's model could not be built, and contributes nothing.
 After a successful reconfigure the two are equal, after a partial failure they differ until someone acts, because proposal 083 never retries a failed cluster until its section changes.
-Whenever applied differs from intended the instance is not ready under design#PR_READINESS, whose verdict requires every cluster of the intended configuration to be serving.
+Whenever applied differs from intended the instance is not ready under design#158, whose verdict requires every cluster of the intended configuration to be serving.
 The converse does not hold: a cordoned, draining or stopping instance is not ready with equal identities, and `kroxylicious_proxy_state` says which.
 Both identities are evaluated at the end of startup and at each `commit()`, never on read, so neither the shutdown drain nor an administrative drain moves them.
 
@@ -86,7 +86,7 @@ The canonical form is the mapper's JSON tree of the record, normalised as follow
 
 The digest therefore never depends on secret material, and a changed inline password does not change it while a changed path does.
 Because the static sections are in the digest, a per host value such as `management.bindAddress` or a host tag under `micrometer` makes every host's digest unique.
-A tier runs identical files, with the container on `0.0.0.0` and the port scoped by `PublishPort` or a firewall as the `PublishPort=` line of design#PR_READINESS does.
+A tier runs identical files, with the container on `0.0.0.0` and the port scoped by `PublishPort` or a firewall as the `PublishPort=` line of design#158 does.
 
 The revision is an optional string chosen by whoever produces the configuration, a commit id, a run id or the operator's referent checksum, carried under a new optional top level key:
 
@@ -104,7 +104,7 @@ A byte identical configuration therefore has one digest in every Kubernetes clus
 `metadata` is carried, not compared: `StaticSectionDiffer` excludes it, since a new key is static by default and every stamped delivery would otherwise be rejected, and no change detector reads it.
 A reconfigure that differs only in the revision therefore applies nothing, counts as a `success` like any other no-op, and replaces both series with the new `revision` label and unchanged digests.
 The key does not collide with design PR https://github.com/kroxylicious/design/pull/96, which adds `version` at the top level.
-Under design PR 117 `metadata` travels in the `Snapshot`, the identities still move only at `commit()`, and design#PR_READINESS owns what ready means before the first one.
+Under design PR 117 `metadata` travels in the `Snapshot`, the identities still move only at `commit()`, and design#158 owns what ready means before the first one.
 
 ### Exposure
 
@@ -147,15 +147,15 @@ The `instance` and `job` labels come from the scraper, a tier label from the scr
 
 The discussion asks that an instance running configuration that must not diverge marks itself not ready.
 A cluster whose new configuration fails to apply ends `stopped` after the remove half of its replace, so it never serves the old configuration while the instance claims the new one.
-The strict verdict of design#PR_READINESS then reports the instance not ready, `kroxylicious_proxy_ready` reads 0, the pod leaves every Service or HAProxy marks the server DOWN, and `GET /configz` shows applied different from intended.
+The strict verdict of design#158 then reports the instance not ready, `kroxylicious_proxy_ready` reads 0, the pod leaves every Service or HAProxy marks the server DOWN, and `GET /configz` shows applied different from intended.
 This is the fail closed behaviour the discussion asked for, without a classification flag on filters.
 
 Across instances the dangerous state is the rollout window itself, which the third query makes observable and measurable, and which a payload transforming change avoids instead of watching.
-A cordon of design#PR_DRAIN is not enough, because a cordoned instance keeps serving its existing connections and Kafka producers hold them open.
+A cordon of design#159 is not enough, because a cordoned instance keeps serving its existing connections and Kafka producers hold them open.
 `POST /admin/drain` closes them after the hold and leaves the instance `cordoned` and out of the pool.
-On Podman hosts the brokerage posts `/admin/drain` to every host before the first replacement, so every old instance is DOWN in HAProxy and serving nothing, then runs the rolling replacement of design#PR_DRAIN.
+On Podman hosts the brokerage posts `/admin/drain` to every host before the first replacement, so every old instance is DOWN in HAProxy and serving nothing, then runs the rolling replacement of design#159.
 Each new container starts `serving` and HAProxy marks it UP once `GET /readyz` answers 200, so only the new configuration serves from the first replacement on, at the price of an interruption clients ride out by reconnecting.
-On Kubernetes a `Recreate` strategy would do the same, but the operator sets no strategy, proposal 151 defers Deployment level controls, and design#PR_DRAIN does not enable the administrative routes on operator managed pods.
+On Kubernetes a `Recreate` strategy would do the same, but the operator sets no strategy, proposal 151 defers Deployment level controls, and design#159 does not enable the administrative routes on operator managed pods.
 Until a `strategy` field on the `KafkaProxy` or an operator driven cordon exists, the bank scales the Deployment to zero around the change, which the CRD allows.
 The alternative is to gate the producer side change on the third query staying quiet.
 
@@ -164,7 +164,7 @@ The alternative is to gate the producer side change on the third query staying q
 The operator stamps `metadata.revision` with the referent checksum it already puts on the pod template, so the ConfigMap of a `KafkaProxy` named `simple` carries `revision: q3Jv2PaL8mA`, the annotation's value.
 The sidecar webhook of [proposal 100](./100-sidecar-injection-webhook.md) stamps the `KroxyliciousSidecarConfig` generation it already records in the pod annotation `sidecar.kroxylicious.io/config-generation`.
 Because the webhook enables no `/metrics`, sidecars publish the identity on `GET /configz` only, and pods injected at different generations differ until recreated.
-The operator needs no read back: under design#PR_READINESS a pod becomes Ready only once every virtual cluster serves, and a rollout proceeds only past Ready pods, so a completed rollout is convergence and the ConfigMap records what was intended.
+The operator needs no read back: under design#158 a pod becomes Ready only once every virtual cluster serves, and a rollout proceeds only past Ready pods, so a completed rollout is convergence and the ConfigMap records what was intended.
 A configuration the new pods cannot apply stalls the rollout at the first replacement, which the Deployment reports through `Progressing`.
 The old pods keep the old digest and revision, none on the broken configuration ever entered a Service, and the fleet alert stays quiet.
 No new `KafkaProxy` condition is defined here: design PR https://github.com/kroxylicious/design/pull/153 adds `Programmed` and [kroxylicious#4906](https://github.com/kroxylicious/kroxylicious/issues/4906) owns `Ready`, where a fact such as "every pod reports the same digest" belongs.
@@ -174,7 +174,7 @@ The bank's Prometheus scrapes tier A through the `PodMonitor` of the monitoring 
 
 The brokerage keeps the proxy configuration in a repository and renders it with an Ansible template, so the commit is the natural revision.
 The proxy reads its file once at startup, so a changed file arrives through a new container, after `podman stop -t` lets the old one drain, or through `systemctl restart` of the Quadlet unit.
-The rolling replacement of design#PR_DRAIN runs with `serial: 1`, drains, replaces and waits for `GET /readyz` to answer 200, and this proposal adds one task before the next host:
+The rolling replacement of design#159 runs with `serial: 1`, drains, replaces and waits for `GET /readyz` to answer 200, and this proposal adds one task before the next host:
 
 ```
 - name: Check the applied configuration identity
