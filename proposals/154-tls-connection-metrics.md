@@ -1,7 +1,9 @@
 # 154 - Metrics for negotiated TLS parameters
 
 Administrators can configure which TLS protocols, cipher suites and named groups the proxy allows, but they cannot see what is actually negotiated on each connection.
-This proposal adds two counters that record the TLS parameters of every TLS connection, on the client side per gateway and on the server side per target cluster, and a per-connection log line that identifies the clients behind each count.
+This proposal adds two counters of opened connections, labelled with each connection's TLS parameters, on the client side per gateway and on the server side per target cluster.
+They replace the existing connection counters, which are deprecated.
+It also adds a per-connection log line that identifies the clients behind each count.
 It addresses [kroxylicious#5197](https://github.com/kroxylicious/kroxylicious/issues/5197).
 
 ## Current situation
@@ -34,7 +36,7 @@ virtualClusters:
 A virtual cluster can have several gateways, for example a plain-text one for internal clients and a TLS one for external clients, each with its own TLS settings.
 
 The existing connection metrics, `kroxylicious_client_to_proxy_connections_total` and `kroxylicious_proxy_to_server_connections_total`, count connections by `virtual_cluster` and `node_id` (the broker the connection is for, or `bootstrap`).
-They record nothing about TLS and nothing about the gateway.
+They count connection attempts, including ones that later fail, and record nothing about TLS and nothing about the gateway.
 
 The proxy does not log the negotiated TLS parameters either, and by default it logs nothing for each connection.
 Today, the only way to see them is to raise the TLS debug level and read the trace output.
@@ -50,7 +52,7 @@ Administrators who plan to tighten their TLS configuration, for example by dropp
 [Proposal 144](https://github.com/kroxylicious/design/blob/main/proposals/144-pqc-support.md) (post-quantum cryptography support) makes this more important, as administrators move towards stricter protocols, cipher suites and named groups.
 Metrics make this visible on a dashboard or in an alert, without debug logging.
 
-The metrics only see connections whose TLS handshake succeeded.
+The metrics only see connections that were established; for TLS, that means the handshake succeeded.
 A client rejected because it shares no protocol or cipher suite with the proxy does not appear, so the metrics show what is in use among the allowed settings, not which clients are failing.
 Failed connections are out of scope for this proposal.
 
@@ -58,14 +60,18 @@ Failed connections are out of scope for this proposal.
 
 ### Metrics
 
-Two counters, each incremented once per successful TLS handshake:
+Two counters of opened connections, each incremented once a connection is established:
 
 | Metric | Labels |
 |---|---|
-| `kroxylicious_client_to_proxy_tls_connections_total` | `virtual_cluster`, `gateway`, `tls_protocol`, `tls_ciphersuite`, `tls_named_group` |
-| `kroxylicious_proxy_to_server_tls_connections_total` | `virtual_cluster`, `target_cluster`, `tls_protocol`, `tls_ciphersuite`, `tls_named_group` |
+| `kroxylicious_client_to_proxy_opened_connections_total` | `virtual_cluster`, `gateway`, `tls_protocol`, `tls_ciphersuite`, `tls_named_group` |
+| `kroxylicious_proxy_to_server_opened_connections_total` | `virtual_cluster`, `target_cluster`, `tls_protocol`, `tls_ciphersuite`, `tls_named_group` |
 
-The names follow the existing `kroxylicious_*_connections_total` counters.
+A TLS connection is established once its handshake succeeds; a plain-text connection, as soon as it is active.
+Plain-text connections are counted too, with empty `tls_*` labels, so one metric describes every connection.
+
+The counters are named `opened` because they count connections that were opened, not connection attempts.
+They replace the existing `kroxylicious_client_to_proxy_connections_total` and `kroxylicious_proxy_to_server_connections_total`, which are deprecated.
 
 `tls_protocol`, `tls_ciphersuite` and `tls_named_group` use the standard JDK names, such as `TLSv1.3`, `TLS_AES_256_GCM_SHA384` and `X25519MLKEM768`.
 These are the same names administrators use in the proxy's TLS configuration, so a value can be compared directly with the configured one.
@@ -82,15 +88,15 @@ Each metric is labelled with where its TLS settings come from.
 
 `node_id` is not used.
 All brokers behind one gateway or cluster share the same TLS settings, so a per-broker breakdown adds series without adding information.
-The existing connection metrics are unchanged and keep `node_id`.
+Per-broker visibility remains available from the `..._active_connections` gauges, which keep `node_id`.
 
 ### What is counted
 
-Only successful handshakes are counted.
-This proposal is about what was negotiated, and a failed handshake negotiated nothing.
+Only established connections are counted.
+A connection that fails before it is established, including one whose TLS handshake fails, is not.
+Failed connections are left to a follow-up proposal.
 
-Plain-text connections are not counted.
-TLS is either on or off for a whole gateway or cluster, so the configuration already shows which connections are unencrypted.
+Plain-text and TLS connections are both counted; plain-text connections have empty `tls_*` labels.
 
 Cardinality stays low.
 Label values come from configured names and from a small set of protocol, cipher suite and named group names.
@@ -103,13 +109,14 @@ The named group is the key exchange algorithm of the handshake, such as `X25519M
 Reading it needs `ExtendedSSLSession.getNamedGroup()`, which JDK 28 adds ([JDK-8388519](https://bugs.openjdk.org/browse/JDK-8388519)) and which is currently in the JDK 28 early-access builds.
 The project's runtime baseline is OpenJDK 21, with 25 preferred (see proposal 144), and neither has it.
 
-The `tls_named_group` label and the `tlsNamedGroup` log field are always present, so the labels of a metric are the same on every JDK.
+The `tls_named_group` label is always present, as is the `tlsNamedGroup` field on TLS connection log lines, so the labels of a metric are the same on every JDK.
 The proxy checks once, at startup, whether the running JDK provides this method:
 
 - If it does, the value is the negotiated named group, or `none` if the handshake negotiated no named group.
 - If it does not, the value is `unsupported`.
 
 An explicit `unsupported` value is clearer in queries and aggregations than a missing label.
+For plain-text connections the label is empty, like the other `tls_*` labels.
 
 The named group is part of this design, but reading it is deferred.
 The first implementation can report `unsupported` for every connection; detecting the API and reporting the real group can be added later, by any contributor, without a new proposal.
@@ -160,29 +167,40 @@ This proposal does not depend on it; the connection logging can be revised to fi
 
 Once the project's minimum Java version provides `ExtendedSSLSession.getNamedGroup()`, the startup check can be removed and `unsupported` will no longer be reported.
 
+Failed connections, and an `authentication` label, are left to a follow-up proposal.
+Failures happen at different stages (before the ClientHello, unknown SNI, TLS handshake, authentication), and each stage knows different labels.
+The follow-up should reuse the label shape of the opened counters.
+
 ## Testing
 
 - Unit tests for the new metrics and the connection log line, for both TLS and plain-text connections.
-- Integration tests that make TLS connections with known protocol and cipher suite settings on both sides, and check the reported metric values, labels and log fields.
+- Integration tests that make TLS and plain-text connections, with known protocol and cipher suite settings on both sides, and check the reported metric values, labels and log fields.
+- Tests that the deprecated connection counters keep working until they are removed.
 - Named group tests check for `unsupported` on JDKs without the API, and for the negotiated group on JDKs that provide it.
 
 ## Affected/not affected projects
 
 **Affected:**
 
-- `kroxylicious` proxy runtime: the two new metrics, the connection log line, and the opt-in log file setting in the default Log4j2 configuration.
-- Proxy documentation: the metrics reference, and how to find the clients behind a metric using the log line.
+- `kroxylicious` proxy runtime: the two opened-connection counters, the deprecation of the existing connection counters, the connection log line, and the opt-in log file setting in the default Log4j2 configuration.
+- Proxy documentation: the metrics reference, including the deprecation, and how to find the clients behind a metric using the log line.
 
 **Not affected:**
 
 - The proxy configuration format.
 - The Kubernetes Operator and its custom resources.
 - The filter API.
-- Existing metrics.
+- Existing metrics other than the two deprecated connection counters.
 
 ## Compatibility
 
-The change is purely additive: two new metrics, one new log line, one new optional logging environment variable, no proxy configuration changes, and no change to existing metrics or labels.
+The new counters, the log line and the optional logging environment variable are additive, and there are no proxy configuration changes.
+
+The existing `kroxylicious_client_to_proxy_connections_total` and `kroxylicious_proxy_to_server_connections_total` counters are deprecated.
+They keep working unchanged, are documented as deprecated, and will be removed in a later release.
+Users should move dashboards and alerts to the opened counters before then.
+The new counters differ in two ways: they count established connections rather than attempts, and they have no `node_id` label.
+Per-broker visibility remains available from the `..._active_connections` gauges.
 The `tls_named_group` label is always present; its value is `unsupported` until the proxy runs on a JDK that provides the API and the named group is implemented.
 
 ## Rejected alternatives
@@ -197,15 +215,28 @@ It was rejected because every broker behind a gateway or cluster uses the same T
 The issue suggests `virtual_cluster` and `gateway` on both metrics.
 It was rejected for the server side because the gateway does not determine upstream TLS settings; the target cluster does.
 
-### Counting plain-text connections with `tls_protocol="none"`
-
-This would let administrators check for unencrypted traffic with a single query.
-It was rejected because plain text is already clear from the configuration, and a TLS metric would then carry non-TLS data.
-
 ### `_info` metric names
 
 The issue names the metrics `kroxylicious_client_to_proxy_tls_connection_info` and `kroxylicious_proxy_to_server_tls_connection_info`.
 By convention, an `_info` metric has a constant value of 1, but these are counters, so they follow the `_total` naming of the existing connection counters.
+
+### Separate TLS-only metrics
+
+An earlier version of this proposal added `kroxylicious_client_to_proxy_tls_connections_total` and `kroxylicious_proxy_to_server_tls_connections_total` alongside the existing connection counters.
+It was rejected because the names were close to the existing counters while counting something different, which would confuse users looking for connection counts.
+
+### TLS labels on the existing connection counters
+
+This would keep a single metric name and avoid a deprecation.
+It was rejected because the existing counters count connection attempts and are incremented before the TLS parameters are known.
+Adding the labels would change what they count while keeping the same name, and their `node_id` label would multiply the series.
+
+### An `authentication` label
+
+This would show how each client authenticated.
+It was rejected for now because a counter's labels are fixed when it is incremented, and SASL authentication completes several requests after the connection is established, and is only known when a SASL filter is configured.
+SASL outcomes are also already counted by `kroxylicious_client_auth_total`.
+It is left to the follow-up proposal on failed connections.
 
 ### Client identity as metric labels
 
