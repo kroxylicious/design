@@ -198,7 +198,7 @@ A rise in `kroxylicious_client_to_proxy_disconnects_total{cause="server_closed"}
 A shutdown drain counts in steps 4 and 5 and `/metrics` disappears with the management event loop, so its outcome is reliably visible only in the logs ("All connections drained successfully", "Drain timeout expired").
 That is one more reason to drain administratively before a planned replacement.
 A connection that arrives while the instance drains is accepted and closed: a client that bounced back, the event the hold exists to prevent, and the sign that `notReadyDelay` does not cover the external layer.
-It is visible today as an INFO log line only, and a counter for it belongs with the failed connection follow-up that https://github.com/kroxylicious/design/pull/154 reserves, so it is Future work here.
+It is visible today as an INFO log line only, and a counter for it belongs with the failed connection follow-up that [proposal 154](./154-tls-connection-metrics.md) leaves open, so it is Future work here.
 No new disconnect cause is added: the state that follows `draining` tells the two drains apart.
 Proposal 083's two drain metrics were never implemented and are not reintroduced: the existing series above already carry the duration and the forced closes.
 
@@ -254,7 +254,7 @@ A fleet can run both versions while it is upgraded: an older instance shuts down
 - `drainTimeout` and the hold on the CRD: `5s` suits ClusterIP Services, and a `loadBalancer` ingress ([proposal 134](./134-shared-loadbalancer-service-config.md)) whose cloud load balancer drops a node only after its own checks may need more.
 - An operator driven cordon, for example through a pod annotation, and a CRD toggle for the administrative operations.
 - Hardening the administrative listener: a bearer token, TLS reusing the existing `Tls` types, or a loopback or Unix domain socket listener separate from the probe listener.
-- A counter of connections rejected while the instance or a virtual cluster drains, shaped with the failed connection follow-up of design PR 154.
+- A counter of connections rejected while the instance or a virtual cluster drains, shaped with the failed connection follow-up of proposal 154.
 - Audit events for cordon, uncordon and drain under design PR 85, and coordination between `reconfigure()` and shutdown with design PR 117.
 - Synthesised early responses for long polling consumers during a drain, a filter SPI addition that proposal 016 identifies.
 
