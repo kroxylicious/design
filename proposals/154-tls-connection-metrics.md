@@ -140,6 +140,7 @@ Using one logger for both kinds of connection keeps connection logging consisten
 
 The logger name deliberately does not look like a class name.
 It is a documented, user-facing name, so it should not change when code is refactored, and its form makes clear to anyone changing the code that the documentation depends on it.
+The logger name, the message and its fields are treated as public API, because users will build filters, alerts and log parsing on them.
 
 Examples, using the default text log format:
 
@@ -174,6 +175,8 @@ This proposal does not depend on it; the connection logging can be revised to fi
 
 Once the project's minimum Java version provides `ExtendedSSLSession.getNamedGroup()`, the startup check can be removed and `not_available` will no longer be reported.
 
+A broader `KROXYLICIOUS_OPERATIONAL_LOG_LEVEL`, covering all operational loggers under `kroxylicious.*`, could later replace `KROXYLICIOUS_CONNECTION_LOG_LEVEL`; that belongs in a separate proposal.
+
 Failed connections, and an `authentication` label, are left to a follow-up proposal.
 Failures happen at different stages (before the ClientHello, unknown SNI, TLS handshake, authentication), and each stage knows different labels.
 The follow-up should reuse the label shape of the opened counters.
@@ -202,6 +205,7 @@ The follow-up should reuse the label shape of the opened counters.
 ## Compatibility
 
 The new counters, the log line and the optional logging environment variables are additive, and there are no proxy configuration changes.
+The connection log line's logger name and fields become public API, so later changes to them need the same care as changes to metrics.
 
 The existing `kroxylicious_client_to_proxy_connections_total` and `kroxylicious_proxy_to_server_connections_total` counters are deprecated.
 They keep working unchanged, are documented as deprecated, and will be removed in a later release.
