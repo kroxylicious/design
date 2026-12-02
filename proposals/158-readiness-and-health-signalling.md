@@ -27,7 +27,7 @@ Hot reload ([proposal 083](./083-hot-reload-feature.md)) replaces a modified clu
 Nothing in the shipped binary calls `reconfigure()`: the controllers that would are proposed in https://github.com/kroxylicious/design/pull/117, and the operator rolls pods instead.
 
 `kroxylicious_proxy_to_server_connections_total{virtual_cluster,node_id}` counts upstream attempts, and `kroxylicious_proxy_to_server_errors_total{virtual_cluster,node_id}` is incremented in `ServerConnectionStateMachine.onServerException()` for a failed connect, a TLS failure or any exception on an established channel, with no `cause` label.
-https://github.com/kroxylicious/design/pull/154 proposes to replace the attempts counter with a counter of opened connections labelled by target cluster and negotiated TLS parameters, and leaves failed connections to a follow-up.
+[Proposal 154](./154-tls-connection-metrics.md) deprecates the attempts counter in favour of a counter of opened connections labelled by target cluster and negotiated TLS parameters, and leaves failed connections to a follow-up proposal.
 The proxy connects upstream only when a client connects, has no active probe and does not retry or fail over ([proposal 137](./137-configurable-upstream-connect-timeout.md)), so an idle instance shows no upstream fact.
 `VirtualClusterModel` reloads each gateway's TLS files when they change, and a failed reload keeps the previous context with a WARN and no metric.
 
@@ -139,12 +139,12 @@ It exists so that there is one authoritative verdict, identical to the probe's, 
 There is no `stopped`: the management server and the meter registries close before the proxy reaches it, so a stopped instance reads as absent, like a dead one.
 Both instance series and every configured cluster's `kroxylicious_virtual_cluster_state` series are registered at startup, before any bind, so `starting` and `initializing` are observable.
 
-The failed connection counter is the follow-up design PR 154 reserves, for the proxy to server direction, and takes the label shape of its `kroxylicious_proxy_to_server_opened_connections_total` plus `stage`.
+The failed connection counter is the follow-up proposal 154 leaves open, for the proxy to server direction, and takes the label shape of its `kroxylicious_proxy_to_server_opened_connections_total` plus `stage`.
 `target_cluster` replaces `node_id` as it does there, and failures per broker stay visible on the unchanged `kroxylicious_proxy_to_server_errors_total`.
 The `tls_*` labels are empty at both stages, since the parameters are only known once a handshake completes, and are carried so that a later stage can report them, since `MeterRegistries` rejects an existing name with a different label set.
 `stage` has the two values the proxy can tell apart on every transport.
 `connect` covers name resolution, timeouts and refusals alike, since refused, unreachable and no route are not distinct exception types everywhere, and the finer cause stays in the log line.
-The counter moves only when client traffic drives connections, and whichever of the two proposals defines it first, the other adopts it unchanged.
+The counter moves only when client traffic drives connections, and if a wider follow-up to proposal 154 defines it first, this proposal adopts that definition unchanged.
 
 ### Kubernetes
 
@@ -257,7 +257,7 @@ The new route and metrics are additive.
 An instance that predates this change does not serve `/readyz` and does not emit the new series, and `/livez` and every existing metric name, label set and value are unchanged, including `kroxylicious_proxy_to_server_errors_total`.
 A fleet can therefore run both versions while it is upgraded, and a query over `kroxylicious_proxy_ready` covers only the upgraded instances until it finishes.
 `kroxylicious_virtual_cluster_state` series now appear at startup, not at the first transition, so a dashboard that read an absent series as starting sees `initializing` instead.
-The new counter does not replace `kroxylicious_proxy_to_server_connections_total`, whose deprecation is design PR 154's.
+The new counter does not replace `kroxylicious_proxy_to_server_connections_total`, whose deprecation is proposal 154's.
 
 ## Future work
 
