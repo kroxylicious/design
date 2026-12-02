@@ -1,7 +1,7 @@
 # 160 - Applied configuration identity
 
 Today a proxy instance cannot say which configuration it runs, so a fleet cannot tell whether its instances agree, and a half applied hot reload is visible only to its caller and in metrics and logs.
-This proposal adds an identity for the configuration each instance applies, a digest of a canonical form plus an optional revision, exposed as two info metrics, on `GET /configz` and in a log line.
+This proposal adds an identity for the configuration each instance applies, a digest of a canonical form plus an optional revision, exposed as two info metrics and in a log line.
 It is one of three proposals answering the discussion on [kroxylicious#4705](https://github.com/kroxylicious/kroxylicious/issues/4705), next to readiness and health signalling ([design#158](https://github.com/kroxylicious/design/pull/158)) and controlled drain and shutdown ([design#159](https://github.com/kroxylicious/design/pull/159)).
 Receiving configuration, by push or by pull, stays with controllers under the SPI of design PR https://github.com/kroxylicious/design/pull/117 and is Future work, because the identity lets either be verified.
 
@@ -55,19 +55,20 @@ A source that reads back what each instance reports needs no reliable acknowledg
 
 The proposal adds no transport: a push endpoint, a file watcher or a pull controller is a `VirtualClusterConfigController` under the SPI of design PR 117 and is Future work.
 On its own it reports and detects, design#158 makes an instance that could not apply its configuration fail closed, and design#159 lets a rolling change avoid its window outside the operator.
+As in design#158 the detail lives on metrics, so this proposal adds no endpoint.
 Statements about Kubernetes, Podman, systemd, HAProxy, Ansible, Prometheus and Kafka clients follow those platforms' documentation and are not verified in this repository.
 
 ### Intended and applied
 
 The intended configuration is the one the orchestrator last committed: the startup file, or the argument of any `reconfigure()` that ran to completion, with or without per cluster errors.
 A reconfigure rejected before any change, for a static difference or a concurrent call, and one that failed catastrophically while planning or applying, leave it untouched.
-The applied configuration needs no new bookkeeping: it is the intended configuration minus every `virtualClusters` entry whose cluster is not `serving` or has no registry entry, with everything else unchanged, including the static sections.
+The applied configuration needs no new bookkeeping: it is the intended configuration minus every `virtualClusters` entry whose cluster is not `serving`, with everything else unchanged, including the static sections.
 A serving cluster always runs its section of the intended configuration, because any difference in it or in a definition it reaches would have made the change detectors replace it.
-A cluster whose add or replace failed is `stopped`, or absent from the registry when a new cluster's model could not be built, and contributes nothing.
+A cluster whose add or replace failed is not serving and contributes nothing.
 After a successful reconfigure the two are equal, after a partial failure they differ until someone acts, because proposal 083 never retries a failed cluster until its section changes.
 Whenever applied differs from intended the instance is not ready under design#158, whose verdict requires every cluster of the intended configuration to be serving.
 The converse does not hold: a cordoned, draining or stopping instance is not ready with equal identities, and `kroxylicious_proxy_state` says which.
-Both identities are evaluated at the end of startup and at each `commit()`, never on read, so neither the shutdown drain nor an administrative drain moves them.
+Both identities are evaluated at the end of startup and each time a reconfigure is committed, never on read, so neither the shutdown drain nor an administrative drain moves them.
 
 ### Digest and revision
 
@@ -104,7 +105,8 @@ A byte identical configuration therefore has one digest in every Kubernetes clus
 `metadata` is carried, not compared: `StaticSectionDiffer` excludes it, since a new key is static by default and every stamped delivery would otherwise be rejected, and no change detector reads it.
 A reconfigure that differs only in the revision therefore applies nothing, counts as a `success` like any other no-op, and replaces both series with the new `revision` label and unchanged digests.
 The key does not collide with design PR https://github.com/kroxylicious/design/pull/96, which adds `version` at the top level.
-Under design PR 117 `metadata` travels in the `Snapshot`, the identities still move only at `commit()`, and design#158 owns what ready means before the first one.
+Under design PR 117 `metadata` travels in the `Snapshot`, and the identities still move only when a reconfigure is committed.
+A plugin configuration that cannot be serialised does not stop startup: both digests read `unavailable` and a WARN line says why.
 
 ### Exposure
 
@@ -114,16 +116,8 @@ Both always carry both labels, `revision=""` when there is none, because `MeterR
 Exactly one series exists per name: when a value changes the previous series is removed, as `MeterRegistries.close()` removes meters, so no dead series accumulate.
 The intended series appears at startup before any port is bound, the applied series when the proxy reaches `STARTED`, where startup is all or nothing so the two are equal.
 
-`GET /configz` on the management server returns the same values as three lines of text:
-
-```
-applied: sha256:db2df66b88567d05acf531e182c18b5f4d937bfeb8a8361a4387c0957f4cb798
-intended: sha256:db2df66b88567d05acf531e182c18b5f4d937bfeb8a8361a4387c0957f4cb798
-revision: 7f3a9c1
-```
-
-While starting the first line reads `applied: none`, and without a revision the third line reads `revision:` with nothing after the colon.
-The route is always on when `management` is configured, like `GET /livez`, since it carries no secret.
+No endpoint is added.
+A person on a host that is not scraped reads the two series from `GET /metrics`, as the play of the Podman section does.
 The proxy also logs one INFO line at startup and at every commit with the keys `appliedDigest`, `intendedDigest` and `revision`.
 
 ### Divergence is a comparison
@@ -147,7 +141,7 @@ The `instance` and `job` labels come from the scraper, a tier label from the scr
 
 The discussion asks that an instance running configuration that must not diverge marks itself not ready.
 A cluster whose new configuration fails to apply ends `stopped` after the remove half of its replace, so it never serves the old configuration while the instance claims the new one.
-The strict verdict of design#158 then reports the instance not ready, `kroxylicious_proxy_ready` reads 0, the pod leaves every Service or HAProxy marks the server DOWN, and `GET /configz` shows applied different from intended.
+The strict verdict of design#158 then reports the instance not ready, `kroxylicious_proxy_ready` reads 0, the pod leaves every Service or HAProxy marks the server DOWN, and the two info series differ.
 This is the fail closed behaviour the discussion asked for, without a classification flag on filters.
 
 Across instances the dangerous state is the rollout window itself, which the third query makes observable and measurable, and which a payload transforming change avoids instead of watching.
@@ -162,8 +156,9 @@ The alternative is to gate the producer side change on the third query staying q
 ### Kubernetes: the bank's tier A
 
 The operator stamps `metadata.revision` with the referent checksum it already puts on the pod template, so the ConfigMap of a `KafkaProxy` named `simple` carries `revision: q3Jv2PaL8mA`, the annotation's value.
+That requires the operator to compute the checksum before it generates the configuration, where today it computes it afterwards.
 The sidecar webhook of [proposal 100](./100-sidecar-injection-webhook.md) stamps the `KroxyliciousSidecarConfig` generation it already records in the pod annotation `sidecar.kroxylicious.io/config-generation`.
-Because the webhook enables no `/metrics`, sidecars publish the identity on `GET /configz` only, and pods injected at different generations differ until recreated.
+The webhook enables no `/metrics`, so a sidecar exposes the identity in its log line only, next to the generation already on the pod annotation, and pods injected at different generations differ until recreated.
 The operator needs no read back: under design#158 a pod becomes Ready only once every virtual cluster serves, and a rollout proceeds only past Ready pods, so a completed rollout is convergence and the ConfigMap records what was intended.
 A configuration the new pods cannot apply stalls the rollout at the first replacement, which the Deployment reports through `Progressing`.
 The old pods keep the old digest and revision, none on the broken configuration ever entered a Service, and the fleet alert stays quiet.
@@ -179,26 +174,17 @@ The rolling replacement of design#159 runs with `serial: 1`, drains, replaces an
 ```
 - name: Check the applied configuration identity
   ansible.builtin.uri:
-    url: "http://{{ inventory_hostname }}:9190/configz"
+    url: "http://{{ inventory_hostname }}:9190/metrics"
     return_content: true
-  register: configz
-  failed_when: "not (configz.content is search('^revision: ' ~ revision ~ '$', multiline=True))"
+  register: metrics
+  failed_when: >-
+    not (metrics.content is search('kroxylicious_applied_configuration_info[{][^}]*revision="' ~ revision ~ '"'))
 ```
 
-The play checks the revision it stamped, because nothing computes the canonical digest outside the proxy, anchored so that `7f3a9c1` does not pass for `7f3a9c1b`.
-A final `run_once` task asserts that every host reported the same `applied` line, the host side form of the first query.
+The play checks the revision it stamped, because nothing computes the canonical digest outside the proxy, and the closing quote in the pattern keeps `7f3a9c1` from passing for `7f3a9c1b`.
+A final `run_once` task asserts that every host reported the same applied digest, the host side form of the first query.
 A host that cannot apply the new file exits 1, because startup is all or nothing, so the `until` loop fails the play, the first query fires and the third stays quiet, the other hosts being cordoned on the old digest.
 A static target list keeps the fleet alert armed between rollouts and catches a hand edited file from that host's next restart.
-
-### Implementation notes
-
-The canonicaliser is new code next to `ConfigParser`, because the existing mapper never normalises plugin type names: the synthesised type information is visible to Jackson only when deserialising.
-It walks the record graph with the `@PluginImplName` and `@PluginImplConfig` annotations the parser already uses, which name the plugin interface of each `type`, nested plugins such as a `kms` included.
-A plugin configuration that cannot be serialised, a failure `toYaml` already has, does not stop startup: both digests read `unavailable` and a WARN line says why.
-`KafkaProxy.doStartup()` creates the identity holder with the intended digest right after the build info metric, before any bind, sets the applied digest at `STARTED`, and the orchestrator updates both in `commit()`.
-By then a bind failure has left the cluster `stopped` through `initializationFailed`, a failed replace keeps the `stopped` entry its remove half left, and a failed add has no registry entry, which counts as non serving.
-`ManagementInitializer` gains the holder for the `GET /configz` route beside `/livez`, and `metadata` becomes a record component of `Configuration` that `StaticSectionDiffer` skips.
-In the operator the referent checksum is computed before the configuration is generated, not in the Deployment dependent resource, and the webhook's `ProxyConfigGenerator` sets the same component.
 
 ### Known limits
 
@@ -212,8 +198,8 @@ After `kroxylicious_reconfigure_total{outcome="catastrophic"}` increments, the i
 The digest is a one way function of a tree without its `PasswordProvider` values, so it reveals nothing beyond equality with a configuration the reader already holds.
 In tree plugins carry their secrets as `PasswordProvider` values, the repository's rule.
 A third party plugin holding a secret as a plain string puts it in the digest input, and the digest then confirms a guess of it, which the redaction hook under Future work closes.
-`metadata.revision` is published verbatim in labels, lines and logs, so no source stamps a secret into it.
-The management server has no TLS or authentication today, and one more GET route without secrets or input leaves its exposure unchanged ([proposal 138](./138-kubernetes-network-policies.md)).
+`metadata.revision` is published verbatim in labels and logs, so no source stamps a secret into it.
+The identity adds no endpoint: it appears on `GET /metrics`, inside the trust boundary design#158 states for the management port, and in the log.
 This proposal accepts no configuration over the network, and the security model of receiving it is still to be written: design PR 117 says nothing about authentication or trust.
 Configuration carries credential references and filter chains that load plugin code, so anyone able to push or substitute it has taken over the proxy.
 
@@ -221,10 +207,10 @@ Configuration carries credential references and filter chains that load plugin c
 
 Affected:
 
-- `kroxylicious-runtime`: the `metadata` component and its static diff exclusion, the canonicaliser and digest, the two info metrics, the `GET /configz` route and the log line, with unit tests and an integration test beside `HotReloadIT`.
-- `kroxylicious-kubernetes/kroxylicious-operator`: computing the referent checksum before generating the configuration and stamping it as `metadata.revision` under the image rule, with golden files updated.
+- `kroxylicious-runtime`: the `metadata` component and its static diff exclusion, the canonicaliser and digest, the two info metrics and the log line, with unit tests and an integration test beside `HotReloadIT`.
+- `kroxylicious-kubernetes/kroxylicious-operator`: computing the referent checksum before generating the configuration and stamping it as `metadata.revision`, under the image rule of design#158, with golden files updated.
 - `kroxylicious-kubernetes/kroxylicious-admission`: stamping `metadata.revision` with the configuration generation under the same rule.
-- `kroxylicious-docs`: the `metadata` key, the metrics, `GET /configz` and the queries in the monitoring chapter, the operator guide's note on the revision and the image rule, and a changelog entry.
+- `kroxylicious-docs`: the `metadata` key, the metrics and the queries in the monitoring chapter, the operator guide's note on the revision and the upgrade order, and a changelog entry.
 
 Not affected:
 
@@ -235,10 +221,16 @@ Not affected:
 
 ## Compatibility
 
-The change is additive: every existing configuration parses unchanged, runs exactly as today and gains two metrics, one route and one log line.
-`metadata` is a new top level key and the parser rejects unknown keys, so a configuration that carries it needs a proxy with this change, including on downgrade.
-A stamped configuration on an older proxy image fails at startup, and `KROXYLICIOUS_IMAGE` is a documented way to pin one, so the operator stamps `metadata.revision` only when the operand image is its bundled default or `KROXYLICIOUS_STAMP_REVISION` is `true`.
-The webhook, whose image is always set through `KROXYLICIOUS_IMAGE`, stamps only when `KROXYLICIOUS_STAMP_REVISION` is `true`, and the operator guide states the upgrade order: operand image first, then the stamp.
+### Upgrading
+
+Nothing that runs today changes behaviour: an existing configuration parses unchanged and runs exactly as before.
+`metadata` is a new top level key and the parser rejects unknown keys, so a proxy that predates this change fails at startup on a configuration that carries it, including after a downgrade.
+The operator and the webhook therefore stamp `metadata.revision` only for the proxy image they were released with, and follow the image rule of design#158 for an overridden one: no stamp, a warning, and an explicit setting to opt in.
+Outside Kubernetes the same order applies by hand: upgrade the instances, then stamp the configuration.
+
+### Mixed versions
+
+The change is additive: an upgraded instance gains two metrics and one log line, and an older one does not emit them.
 Digests are compared between instances of one version: a release that changes the canonical form changes the digest of an unchanged file, and `kroxylicious_build_info` tells a version upgrade apart from a configuration change.
 
 ## Future work
@@ -255,6 +247,11 @@ Whichever is built, its security model is part of its proposal, and both read th
 **Multi file configuration.** Design PR 96 makes the configuration a set of files: the canonical form covers the merged model, binary resources contribute their generation rather than their bytes, and passwords stay outside.
 
 ## Rejected alternatives
+
+### An endpoint for the identity
+
+An earlier draft added `GET /configz`, returning both digests and the revision as text.
+Rejected for the reason design#158 gives for its own endpoints: nothing that routes traffic reads it, and the metrics already have a consumer, so the play and a person on the host read `GET /metrics`.
 
 ### A digest of the file bytes
 
