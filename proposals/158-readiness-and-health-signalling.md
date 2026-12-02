@@ -141,7 +141,7 @@ Both instance series and every configured cluster's `kroxylicious_virtual_cluste
 
 The failed connection counter is the follow-up design PR 154 reserves, for the proxy to server direction, and takes the label shape of its `kroxylicious_proxy_to_server_opened_connections_total` plus `stage`.
 `target_cluster` replaces `node_id` as it does there, and failures per broker stay visible on the unchanged `kroxylicious_proxy_to_server_errors_total`.
-The `tls_*` labels are empty at both stages, where nothing has been negotiated, and are carried so that a later stage can report them, since `MeterRegistries` rejects an existing name with a different label set.
+The `tls_*` labels are empty at both stages, since the parameters are only known once a handshake completes, and are carried so that a later stage can report them, since `MeterRegistries` rejects an existing name with a different label set.
 `stage` has the two values the proxy can tell apart on every transport.
 `connect` covers name resolution, timeouts and refusals alike, since refused, unreachable and no route are not distinct exception types everywhere, and the finer cause stays in the log line.
 The counter moves only when client traffic drives connections, and whichever of the two proposals defines it first, the other adopts it unchanged.
@@ -209,8 +209,10 @@ It is plain HTTP without authentication, which this proposal leaves as it is, so
 That means `management.bindAddress` or an address published on the operations network only, a host firewall on Podman hosts, and a `NetworkPolicy` such as [proposal 138](./138-kubernetes-network-policies.md) provides once implemented.
 The design does not rest on that layer alone.
 `GET /readyz` discloses whether the instance is ready, and its diagnostic body adds one instance level reason from a closed list: no virtual cluster name, no count, no configuration value and no failure detail.
-Names and per cluster state stay on `GET /metrics`, which is opt in and already carries them.
 The route is read only and takes no input, so a caller who reaches the port learns the instance's state and can change nothing.
+Names appear only on `GET /metrics`, which already carries virtual cluster names and gains target cluster names with the new counter.
+A hand written configuration opts into that endpoint and the operator always enables it, and whoever reaches the port for the probe can read it too, so the two share one trust boundary.
+Separating them, or authenticating the port, is left to a hardening proposal.
 The probe script talks only to the local management port.
 
 ## Affected/not affected projects
