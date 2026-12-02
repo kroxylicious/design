@@ -2,8 +2,8 @@
 
 Today the proxy's only health signal is `GET /livez`, which answers 200 from the management bind until the management event loops shut down after the drain.
 A probe on it cannot tell a starting, draining or broken instance from a serving one.
-This proposal adds a readiness verdict computed from the lifecycle state machines, failing closed, as `GET /readyz`, as `GET /readyz/virtual-clusters/<name>`, and as the metrics `kroxylicious_proxy_ready` and `kroxylicious_proxy_state`.
-It inventories the health facts the proxy already exports, adds the missing upstream fact, and moves the Kubernetes readiness probes to `/readyz`.
+This proposal adds a readiness verdict computed from the lifecycle state machines, failing closed, as the status code of `GET /readyz` and as the metric `kroxylicious_proxy_ready`, and keeps the detail behind the verdict on metrics.
+It lists the health facts the proxy exports and the gaps, adds the instance state and a failed upstream connection counter, and moves the Kubernetes readiness probes to `/readyz`.
 It is one of three proposals answering the discussion on [kroxylicious#4705](https://github.com/kroxylicious/kroxylicious/issues/4705): the controlled drain ([design#159](https://github.com/kroxylicious/design/pull/159)) adds the instance states readiness needs while an instance is replaced, and the applied configuration identity ([design#160](https://github.com/kroxylicious/design/pull/160)) relies on this verdict to fail closed.
 
 ## Current situation
@@ -13,25 +13,23 @@ The management HTTP server is optional: `management.bindAddress` defaults to `0.
 `RoutingHttpServer` serves GET only, matches paths exactly, answers 500 when a handler throws, and has neither TLS nor authentication.
 
 Startup is all or nothing: `KafkaProxy.doStartup()` creates the meter registries, issues the management bind, binds every gateway, waits for all, then marks every cluster `serving` and the proxy `STARTED`.
-If any bind fails, every cluster is marked failed and `startup()` fails, so the process exits 1 ([proposal 098](./098-kafkaproxy-threading-and-lifecycle.md) requires a non zero status).
+If any bind fails, every cluster is marked failed and `startup()` fails.
+A startup failure exits 1 whatever its cause ([proposal 098](./098-kafkaproxy-threading-and-lifecycle.md) requires a non zero status, and an invalid command line exits 2), and under the operator the pod's termination message carries the last log lines.
 `doShutdown()` unbinds every gateway port, drains every serving cluster, then shuts the Netty event loops down, management included, and `/livez` answers 200 throughout.
 
-The [proposal 016](./016-virtual-cluster-lifecycle.md) lifecycle is implemented per virtual cluster: states `initializing`, `serving`, `draining`, `failed`, `stopped`, and the three metrics in the inventory below.
+The [proposal 016](./016-virtual-cluster-lifecycle.md) lifecycle is implemented per virtual cluster: states `initializing`, `serving`, `draining`, `failed`, `stopped`, and the three metrics in the gap analysis below.
 The gauge is registered on a cluster's first transition, so `state="initializing"` never reads 1.
 `VirtualClusterRegistry.initializationFailed()` moves a cluster to `failed` and at once to `stopped` in one task, so the documented `state="failed"` alert is never scraped.
-The registry is append only: a removed cluster stays `stopped` for the life of the process, and only `Stopped.priorFailureCause` tells failure from removal.
 
 The proxy's own `LifecycleState` (`NEW`, `STARTING`, `STARTED`, `STOPPING`, `STOPPED`) has no metric.
-Hot reload ([proposal 083](./083-hot-reload-feature.md)) replaces a modified cluster by removing and re-adding it.
-One whose new configuration fails ends `stopped` while the others keep serving.
+Hot reload ([proposal 083](./083-hot-reload-feature.md)) replaces a modified cluster by removing and re-adding it, and one whose new configuration fails ends `stopped` while the others keep serving.
 `ConfigurationReloadOrchestrator` records the submitted configuration as current regardless, exposes no accessor for it, and never retries that cluster until its section changes.
 Nothing in the shipped binary calls `reconfigure()`: the controllers that would are proposed in https://github.com/kroxylicious/design/pull/117, and the operator rolls pods instead.
 
 `kroxylicious_proxy_to_server_connections_total{virtual_cluster,node_id}` counts upstream attempts, and `kroxylicious_proxy_to_server_errors_total{virtual_cluster,node_id}` is incremented in `ServerConnectionStateMachine.onServerException()` for a failed connect, a TLS failure or any exception on an established channel, with no `cause` label.
-The proxy connects upstream only when a client connects, has no active probe and does not retry or fail over ([proposal 137](./137-configurable-upstream-connect-timeout.md)).
-An idle instance shows no upstream fact.
-`VirtualClusterModel` watches each gateway's TLS key, certificate, key store and trust store files and rebuilds its `SslContext` on change.
-A failed rebuild keeps the previous context and logs a WARN, with no metric.
+https://github.com/kroxylicious/design/pull/154 proposes to replace the attempts counter with a counter of opened connections labelled by target cluster and negotiated TLS parameters, and leaves failed connections to a follow-up.
+The proxy connects upstream only when a client connects, has no active probe and does not retry or fail over ([proposal 137](./137-configurable-upstream-connect-timeout.md)), so an idle instance shows no upstream fact.
+`VirtualClusterModel` reloads each gateway's TLS files when they change, and a failed reload keeps the previous context with a WARN and no metric.
 
 The operator's Deployment points both probes (readiness `periodSeconds` 1, `failureThreshold` 3) at `GET /livez` on the `management` port, and every generated `Service` selects every pod.
 The sidecar webhook (`PodMutator`) injects startup, liveness and readiness probes that all read `/livez`.
@@ -47,7 +45,7 @@ Today that holds while gateways bind, during the shutdown drain, and after a hot
 In each window the pod stays Ready and an HAProxy check on `/livez` keeps the server UP.
 The discussion asked for a signal distinguishing starting, ready, degraded and dead, and that a failing instance not be trusted to report its own health.
 Liveness is therefore read by absence, and the finer states are self reported from the state machines that gate traffic, failing closed.
-Because the routing decision may be made in another failure domain, the instance verdict exists as an endpoint and as a metric computed from one rule.
+Because the routing decision may be made in another failure domain, the verdict exists as a status code and as a metric computed from one rule.
 
 ## Proposal
 
@@ -56,83 +54,97 @@ Because the routing decision may be made in another failure domain, the instance
 This proposal guards against that risk, not against silent failure, where an instance believes it is healthy while every request through it fails.
 No signal the instance emits can catch that, and external active checking with a synthetic Kafka client is a different proposal.
 Cross site routing and global load balancing belong to the external layer, and there is no single `degraded` verdict: the proxy reports facts, the consumer aggregates.
-The issue's four states map as follows: starting is 503 with `proxy: starting`, ready is 200, degraded is the set of facts below, and dead is no answer.
+The issue's four states map as follows: starting is 503, ready is 200, degraded is the set of facts below, and dead is no answer, with the reason in the exit status and the last log lines.
 Kubernetes, Podman, systemd, HAProxy and Ansible behaviour is described as their documentation states it (Kubernetes "Pod Lifecycle", "Sidecar Containers" and "Deployments", podman-run(1), podman-systemd.unit(5), the HAProxy Configuration Manual), not verified here.
+
+### Surfaces and their consumers
+
+Each surface has one kind of consumer.
+Whatever routes traffic and can reach the instance reads a status code and never a body: the kubelet, a load balancer health check, a Podman health check.
+People, alerts and collation across sites read metrics, which Prometheus and Alertmanager already consume and keep the history of.
+So the status code of `GET /readyz` carries the verdict, and the reasons behind it are metrics.
+Routing never depends on the metrics pipeline: losing the scraper changes what people see, not where traffic goes.
 
 ### Endpoints
 
-All paths live on the existing management server, GET only, `text/plain`, with no new configuration key.
+Both paths live on the existing management server, GET only, with no new configuration key.
 `GET /livez` is unchanged, and liveness is never derived from serving state: a cluster `stopped` by a bad configuration needs a corrected configuration, not a restart.
 
-`GET /readyz` answers 200 with the body `ready` when the instance is ready.
-Otherwise it answers 503 with a first line `not ready` and one reason per line, such as `proxy: starting`, `proxy: stopping`, `virtual cluster "payments": initializing` or `virtual cluster "payments": stopped after failure: BindException`.
+`GET /readyz` answers 200 when the instance is ready and 503 otherwise, and that status code is the whole contract.
 The verdict is computed on every request from the proxy and virtual cluster lifecycles, never from a flag set on a happy path.
-It can be no more optimistic than those state machines and inspects no channel, so an instance failing every request still reads `serving`: the silent failure left to external checking.
 A 500 from `RoutingHttpServer` or no answer at all reads as not ready too: the signal fails closed.
 
-`GET /readyz/virtual-clusters/<name>` answers 200 when the instance is `STARTED`, neither cordoned, draining nor stopping, and that cluster is `serving`, 503 otherwise, and 404 for an unknown name.
-It serves a load balancer that routes per virtual cluster.
+The response body is a diagnostic for a person with `curl` on a host that is not scraped, not a contract, and nothing should parse it.
+It is `ready`, or `not ready` followed by one instance level reason: `proxy: starting`, `proxy: stopping`, `virtual clusters: not all serving`, or one of the drain proposal's two states.
+It names no virtual cluster, counts none and carries no failure detail, so it says nothing about what the instance fronts.
+Which cluster, and why, is read from the metrics and the logs.
 
 ### The readiness verdict
 
 An instance is ready when all of the following hold:
 
-- the proxy lifecycle is `STARTED`, which after an all or nothing startup means the management port and every gateway are bound,
+- the proxy has finished starting, which after an all or nothing startup means the management port and every gateway are bound,
 - the instance is not cordoned, draining or stopping, the first two being the drain proposal's states, and
-- every virtual cluster of the intended configuration is `serving`.
+- every configured virtual cluster is serving.
 
 On its own this proposal reports `stopping` from the `shutdown()` call until the management server goes, so the 503 is observable through the whole drain.
 Once the drain proposal lands, `draining` covers its hold, the unbind and the drain, and `stopping` the Netty shutdown and registry close, so the not ready span does not change.
 
-The intended configuration is the startup file or the argument of the last `reconfigure()` the orchestrator committed, as the identity proposal defines it.
-So during a `reconfigure()` a cluster being removed or replaced counts as not serving until the commit, and one being added counts only once committed.
-The verdict iterates that configuration, not the append only registry, and a committed removal does not count.
-The reason for a cluster `stopped` after a failure carries the class name of `Stopped.priorFailureCause`, never its message.
-Upstream reachability, error rates and throughput never enter the verdict: those facts go to metrics and the consumer decides (see Rejected alternatives).
+The configured virtual clusters are those of the intended configuration, which the identity proposal defines.
+When that set changes at runtime, a cluster being removed or replaced counts as not serving until the change is committed, a newly added one counts only once committed, and a removed one no longer counts.
+Upstream reachability, error rates and throughput never enter the verdict.
 
-The third condition is strict, but after startup it equals "startup finished", since startup is all or nothing.
-The only way to a partially serving instance is a `reconfigure()` that failed for one cluster, never retried until its section changes, so the instance needs intervention anyway.
-Removing it from rotation also makes the partially applied configuration visible, which the identity proposal relies on for payload transforming filters.
-Pod readiness is binary and pod wide, so some instance level rule has to be chosen, and the strict one never claims readiness for a cluster that is not serving.
-One virtual cluster per `KafkaProxy` gives Kubernetes users per cluster readiness.
-The cost is blast radius: one cluster that cannot serve removes the instance for the clusters that could, and a replaced cluster removes it for its drain and restart.
-Proposal 016 named "all clusters must be serving" and "at least one cluster must not be stopped" as thresholds a probe could apply.
-It left the choice open because "per-cluster independence has value even when all clusters are failed", and other rules are discussed under Rejected alternatives and Future work.
+The third condition is strict.
+Pod readiness is binary and pod wide, so an instance level rule has to be chosen, and the strict one never claims readiness for a cluster that is not serving.
+The cost is blast radius: one cluster that cannot serve takes the instance out for the clusters that could, and a replaced cluster takes it out for its drain and restart.
+The identity proposal relies on the strict rule, because taking the instance out of rotation is what makes a partially applied configuration visible.
+Looser thresholds are discussed under Rejected alternatives.
 
-### Facts rather than a degraded verdict
+Computing the verdict needs two things the runtime does not offer today: the management server must be able to read the proxy and virtual cluster lifecycles, and the reload orchestrator must expose the configuration it last committed, which it keeps private.
 
-The table maps the facts the discussion lists onto what exists.
+### Gap analysis
 
-| Fact | Existing metric | Status |
+There is no `degraded` verdict: the proxy exports facts and the consumer aggregates them under its own policy.
+The table sets the facts the discussion lists against what the proxy exports today.
+
+| Fact | Today | Status |
 |---|---|---|
 | Virtual cluster lifecycle state | `kroxylicious_virtual_cluster_state{virtual_cluster,state}` (proposal 016) | Exists, registered at startup by this proposal |
-| Lifecycle failure history | `kroxylicious_virtual_cluster_transitions_total{virtual_cluster,from,to}`, `kroxylicious_virtual_cluster_state_duration_seconds{virtual_cluster,state}` (proposal 016) | Exists: `from="failed",to="stopped"` traces a failed reload |
-| Gateway bound | none | No source: `EndpointRegistry` has no query. `STARTED` means every gateway is bound |
+| Lifecycle failure history | `kroxylicious_virtual_cluster_transitions_total{virtual_cluster,from,to}`, `kroxylicious_virtual_cluster_state_duration_seconds{virtual_cluster,state}` (proposal 016) | Exists: `from="failed",to="stopped"` traces a failure |
+| Gateway bound | none | Not exported separately: a started instance has every gateway bound |
 | Gateway TLS material reload | none | Missing, see Future work |
-| Upstream connection failures | `kroxylicious_proxy_to_server_errors_total{virtual_cluster,node_id}` and `kroxylicious_proxy_to_server_connections_total` ([proposal 003](./003-metric-improvements.md)), and the later `kroxylicious_proxy_to_server_active_connections` gauge | Partial, no cause: `kroxylicious_proxy_to_server_connection_failures_total` is added |
+| Upstream connection failures | `kroxylicious_proxy_to_server_errors_total{virtual_cluster,node_id}`, without a stage or a cause | Partial: new, see New metrics |
 | Reconfigure outcome | `kroxylicious_reconfigure_total{outcome}`, `kroxylicious_reconfigure_clusters_affected_total{operation,outcome}`, `kroxylicious_reconfigure_duration_seconds` (proposal 083) | Exists |
-| Instance lifecycle state | none (asked for by proposal 098) | Missing: `kroxylicious_proxy_state` is added |
-| Instance readiness verdict | none | Missing: `kroxylicious_proxy_ready` is added |
+| Instance lifecycle state | none (asked for by proposal 098) | Missing: new, see New metrics |
+| Instance readiness verdict | none | Missing: new, see New metrics |
 
 A failed TLS reload, the mutual TLS side of the discussion, leaves the instance serving the previous material: the verdict ignores it, since the instance still serves, but the consumer needs to see it.
-Throughput, latency and per connection health are judgements against a baseline the proxy does not hold, and `kroxylicious_virtual_cluster_state_duration_seconds{state="initializing"}` already records startup duration.
+Throughput, latency and per connection health are judgements against a baseline the proxy does not hold.
+The startup duration proposal 098 asked for is already recorded by `kroxylicious_virtual_cluster_state_duration_seconds{state="initializing"}`.
 
 ### New metrics
 
 | Metric | Type | Labels | Description |
 |---|---|---|---|
 | `kroxylicious_proxy_state` | StateSet gauge | `state` | 1 for the current state, 0 otherwise: `starting`, `serving`, `stopping`, plus the drain proposal's `cordoned` and `draining` |
-| `kroxylicious_proxy_ready` | Gauge, 0 or 1 | none | The `/readyz` verdict, evaluated at scrape time by the function that serves the endpoint |
-| `kroxylicious_proxy_to_server_connection_failures_total` | Counter | `virtual_cluster`, `node_id`, `cause` | Upstream connection attempts that failed before becoming usable, `cause` one of `connect_timeout`, `connection_refused`, `unresolved_address`, `tls_handshake`, `other` |
+| `kroxylicious_proxy_ready` | Gauge, 0 or 1 | none | The readiness verdict, evaluated at scrape time by the function that answers `/readyz` |
+| `kroxylicious_proxy_to_server_failed_connections_total` | Counter | `virtual_cluster`, `target_cluster`, `stage`, `tls_protocol`, `tls_ciphersuite`, `tls_named_group` | Upstream connections that failed before they were established, by the stage that failed: `connect` or `tls_handshake` |
 
-`kroxylicious_proxy_state` is the gauge proposal 098 asked for, with `started` renamed `serving` to match the cluster vocabulary once the drain proposal's states exist within `STARTED`.
-It is derived from the proxy lifecycle and the drain proposal's instance state together, not from `LifecycleState` alone.
+The two instance metrics do not duplicate each other: `kroxylicious_proxy_state` is the instance's own lifecycle, and ready means `state="serving"` and every configured virtual cluster serving.
+An instance can therefore read `serving` and not ready once a cluster stops while the others serve.
+In the shipped binary the two always agree, because startup is all or nothing and nothing changes the set of clusters at runtime, so the distinct value of `kroxylicious_proxy_ready` is forward looking.
+It exists so that there is one authoritative verdict, identical to the probe's, and nobody re-derives the rule in PromQL and lets it drift from `/readyz`.
+
+`kroxylicious_proxy_state` is the gauge proposal 098 asked for, with `started` renamed `serving` to match the cluster vocabulary.
 There is no `stopped`: the management server and the meter registries close before the proxy reaches it, so a stopped instance reads as absent, like a dead one.
+Both instance series and every configured cluster's `kroxylicious_virtual_cluster_state` series are registered at startup, before any bind, so `starting` and `initializing` are observable.
 
-The failure counter is incremented in `onServerException()` only while the server connection is still `Connecting`, which for a TLS upstream includes the handshake, since `KafkaProxyBackendHandler` calls `onServerActive()` only on a successful `SslHandshakeCompletionEvent`.
-Exceptions on an established connection keep incrementing only `kroxylicious_proxy_to_server_errors_total`, unchanged, and the new name is needed because `MeterRegistries` rejects an existing name with a different tag set.
-It moves only when client traffic drives connections: an idle standby shows nothing.
-Both instance level series and every configured cluster's `kroxylicious_virtual_cluster_state` series are registered in `doStartup()` once the meter registries exist, before any bind, since the constructor has no registries.
+The failed connection counter is the follow-up design PR 154 reserves, for the proxy to server direction, and takes the label shape of its `kroxylicious_proxy_to_server_opened_connections_total` plus `stage`.
+`target_cluster` replaces `node_id` as it does there, and failures per broker stay visible on the unchanged `kroxylicious_proxy_to_server_errors_total`.
+The `tls_*` labels are empty at both stages, where nothing has been negotiated, and are carried so that a later stage can report them, since `MeterRegistries` rejects an existing name with a different label set.
+`stage` has the two values the proxy can tell apart on every transport.
+`connect` covers name resolution, timeouts and refusals alike, since refused, unreachable and no route are not distinct exception types everywhere, and the finer cause stays in the log line.
+The counter moves only when client traffic drives connections, and whichever of the two proposals defines it first, the other adopts it unchanged.
 
 ### Kubernetes
 
@@ -142,7 +154,8 @@ So a pod joins the `Services` only once every gateway is bound and every cluster
 
 The sidecar webhook moves its readiness and startup probes to `/readyz` and keeps liveness on `/livez`, so an application pod becomes Ready only once its sidecar serves the bootstrap address it injects, as intended.
 The startup probe honours `starting`, and for a native sidecar it also gates the start of the application containers.
-The `KafkaProxy` `Ready` condition is not redefined here (design PR 153 adds `Programmed` and leaves `Ready` to kroxylicious#4906), and the never written `KafkaProxy.status.clusters[]` is the natural home for per cluster facts if the operator ever reads pods or metrics.
+Both move the probe only for a proxy image known to serve `/readyz` (see Upgrading).
+The `KafkaProxy` `Ready` condition is not redefined here: design PR 153 adds `Programmed` and leaves `Ready` to kroxylicious#4906.
 
 ### Load balancers and Podman hosts
 
@@ -152,23 +165,20 @@ Each Kubernetes mechanism has a counterpart:
 | Kubernetes | Proxy signal | Podman host |
 |---|---|---|
 | `livenessProbe`, the kubelet restarts the container | `GET /livez` | Podman health check (`--health-cmd` or Quadlet `HealthCmd=`) with `--health-on-failure=kill` or `HealthOnFailure=kill`, so that systemd `Restart=` owns the restart (podman-run(1)) |
-| `startupProbe` | `GET /readyz` 503 `proxy: starting`, then 200 | Podman startup health check (`--health-startup-cmd` or `HealthStartupCmd=`) with `Notify=healthy`, so systemd reports the unit started once it passes |
-| `readinessProbe`, `Service` endpoints follow it | `GET /readyz`, `GET /readyz/virtual-clusters/<name>`, `kroxylicious_proxy_ready` | HAProxy `option httpchk` on the management port, one backend per bootstrap address using the per cluster path |
+| `startupProbe` | `GET /readyz` 503, then 200 | Podman startup health check (`--health-startup-cmd` or `HealthStartupCmd=`) with `Notify=healthy`, so systemd reports the unit started once it passes |
+| `readinessProbe`, `Service` endpoints follow it | `GET /readyz`, `kroxylicious_proxy_ready` | HAProxy `option httpchk` on the management port |
 | `PodMonitor` | `GET /metrics` | static Prometheus targets on the management port |
 | Deployment rolling update gated on readiness | `/readyz` 200 on the new instance before the next is replaced | Ansible play with `serial: 1` waiting for `/readyz` 200 on each host (drain proposal) |
 
-The image has no HTTP client for a Podman health check.
-The distribution and the image gain `bin/kroxylicious-probe.sh <path>`, which issues `GET <path>` to the local management port and fails unless the status is 200.
-The image has bash (the start scripts use it), and the script can use bash's `/dev/tcp` redirection, a Red Hat build time feature to be confirmed during implementation.
-The fallback is a probe binary, a package that proposal 149 shrank the image to avoid.
-A startup check that never passes does not restart the container unless `HealthStartupRetries=` is set, so `TimeoutStartSec=` bounds the wait for `Notify=healthy`, and `StopTimeout=` takes the drain proposal's sum.
-The management port is published on the host's operations address only (`PublishPort=10.0.1.11:9190:9190`), the container still binding `0.0.0.0`, so HAProxy and Prometheus reach it and the published Kafka address does not.
-HAProxy checks the management port, never a gateway port (see Rejected alternatives), with the per cluster path or `GET /readyz` for one verdict per instance:
+The image has no HTTP client, so the distribution and the image gain `bin/kroxylicious-probe.sh <path>`, which issues `GET <path>` to the local management port and fails unless the status is 200.
+It uses the bash the start scripts already need and its `/dev/tcp` redirection, a Red Hat build time feature to confirm during implementation, with a probe binary as the fallback, a package that proposal 149 shrank the image to avoid.
+The management port is published on the host's operations address only (`PublishPort=10.0.1.11:9190:9190`), so HAProxy and Prometheus reach it and clients of the published Kafka address do not.
+HAProxy checks the management port, never a gateway port (see Rejected alternatives):
 
 ```
-backend payments-bootstrap
+backend kafka
     mode tcp
-    option httpchk GET /readyz/virtual-clusters/payments
+    option httpchk GET /readyz
     http-check expect status 200
     default-server check port 9190 inter 2s fall 2 rise 2
     server b1 10.0.1.11:9292
@@ -178,42 +188,41 @@ backend payments-bootstrap
 
 HAProxy marks a server DOWN after `fall` failed checks `inter` apart, so at least `fall` times `inter` plus the time to answer is the latency the drain proposal's hold covers.
 
-### Collation across two failure domains
+### Collation per failure domain
 
-The proxy emits and the collator aggregates: `instance` and `job` labels come from the scraper, a tier label from `PodMonitor` relabelling or the existing `micrometer` `CommonTagsHook`, and no proxy to proxy signalling is proposed.
-`max_over_time(kroxylicious_proxy_ready[5m]) == 0` alerts on an instance not ready for five minutes, `count by (tier) (kroxylicious_proxy_ready == 0)` counts them per tier, and the two StateSets say why.
+Readiness is computed and consumed inside one failure domain.
+Each domain's collator sees only its own instances, the verdict in one domain never depends on another's, and no proxy to proxy signalling exists or is needed.
+That is what collating on metrics buys: every domain reads the same signals from its own scraper, and nothing has to cross the boundary between them.
 
-The bank runs the producing and consuming applications and a proxy tier (tier A) in its own Kubernetes cluster, managed by the operator.
-The brokerage runs the Kafka brokers and a proxy tier (tier B) on Podman hosts managed with Ansible behind HAProxy in TCP mode.
-Tier A's target cluster bootstrap is the HAProxy address tier B advertises, and neither organisation can reach the other's platform, management ports or Prometheus, so each reads only its own instances, with the same metrics on both platforms.
-Tier A cannot become not ready because tier B is unhealthy, since upstream facts never enter the verdict.
-The bank's only view of the brokerage is the data path, visible in tier A's upstream facts towards the published address, and its policy decides what to do.
+For example, a bank runs the applications and a proxy tier (tier A) on Kubernetes, and a brokerage runs the Kafka brokers and a proxy tier (tier B) on Podman hosts behind HAProxy, at the address tier A targets.
+Neither can reach the other's platform, management ports or Prometheus.
+Tier A cannot become not ready because tier B is unhealthy, since upstream facts never enter the verdict, and the bank learns nothing about what stands behind that address beyond its own upstream facts.
 
-### Implementation notes
-
-`ManagementInitializer` is built with `MeterRegistries` and `ManagementConfiguration` only, so the `VirtualClusterRegistry`, a view of the proxy state and the committed configuration (which the orchestrator must expose) are handed to it too.
-`RoutingHttpServer` gains a prefix match for `/readyz/virtual-clusters/<name>` accepting one path segment, 404 otherwise, and until the orchestrator exists the handler answers `proxy: starting`.
-The `cause` label is derived from the throwable reaching `onServerException()` while `Connecting`: `ConnectTimeoutException` before `ConnectException`, which it extends, and `UnknownHostException` as `unresolved_address`, since the proxy connects by host name through Netty's default resolver.
-TLS handshake failures map to `tls_handshake`, the rest to `other`, and the label values are the contract, the mapping implementation.
+Each side runs the same queries against its own scraper, with a tier label from the scrape configuration or the existing `micrometer` `CommonTagsHook`.
+`max_over_time(kroxylicious_proxy_ready[5m]) == 0` finds an instance that has not been ready for five minutes, and the two StateSets say why.
+`sum by (tier) (kroxylicious_proxy_ready) < 2` finds a tier that has lost its redundancy, the condition to alert on when the tier is sized to lose one instance.
 
 ## Security considerations
 
-The management server is plain HTTP without authentication, and this proposal leaves that as it is.
-`GET /readyz` reveals the instance state, the configured virtual clusters' names and states, and the class name of a failure, never a secret, a configuration value or an exception message.
-Without the Prometheus endpoint the names are new on the port, and the per cluster path confirms a name exists through 404 against 503.
-Exposure of the management port is unchanged: the kubelet already reaches it for `/livez`, [proposal 138](./138-kubernetes-network-policies.md) opens port 9190 to the metric scraper once implemented, and `management.bindAddress` controls access.
+The management port is an operations interface: the kubelet, a load balancer's health check and the metrics scraper reach it, and nothing else should.
+It is plain HTTP without authentication, which this proposal leaves as it is, so restricting who can reach it is the first layer of defence.
+That means `management.bindAddress` or an address published on the operations network only, a host firewall on Podman hosts, and a `NetworkPolicy` such as [proposal 138](./138-kubernetes-network-policies.md) provides once implemented.
+The design does not rest on that layer alone.
+`GET /readyz` discloses whether the instance is ready, and its diagnostic body adds one instance level reason from a closed list: no virtual cluster name, no count, no configuration value and no failure detail.
+Names and per cluster state stay on `GET /metrics`, which is opt in and already carries them.
+The route is read only and takes no input, so a caller who reaches the port learns the instance's state and can change nothing.
 The probe script talks only to the local management port.
 
 ## Affected/not affected projects
 
 Affected:
 
-- `kroxylicious-runtime`: the `/readyz` routes and verdict, the three new metrics, the startup registration of the lifecycle series, with tests.
+- `kroxylicious-runtime`: the `/readyz` route and verdict, the three new metrics, the startup registration of the lifecycle series, read access to the proxy and virtual cluster lifecycles for the management server, and the committed configuration exposed by the reload orchestrator, with tests.
 - `kroxylicious-app`: `bin/kroxylicious-probe.sh` in the binary distribution and the image.
 - The `compose/` example at the repository root: a `healthcheck` for the proxy service.
-- `kroxylicious-kubernetes/kroxylicious-operator`: the readiness probe path in `ProxyDeploymentDependentResource`, with its unit tests and golden files.
-- `kroxylicious-kubernetes/kroxylicious-admission`: the startup and readiness probe paths in `PodMutator`.
-- `kroxylicious-docs`: both guides (`/livez`, `/readyz`, the new metrics, corrected `initializing` and `failed` alert descriptions, the probe change, a HAProxy and Podman health check section) and a changelog entry.
+- `kroxylicious-kubernetes/kroxylicious-operator`: the readiness probe path in `ProxyDeploymentDependentResource` and the image rule of Upgrading, with unit tests and golden files.
+- `kroxylicious-kubernetes/kroxylicious-admission`: the startup and readiness probe paths in `PodMutator`, under the same rule.
+- `kroxylicious-docs`: both guides (the two endpoints, the new metrics, corrected `initializing` and `failed` alert descriptions, the upgrade order, a HAProxy and Podman health check section), the release notes and a changelog entry.
 
 Not affected:
 
@@ -223,23 +232,44 @@ Not affected:
 
 ## Compatibility
 
-The new routes and metrics are additive, and `/livez` and every existing metric name, label set and value are unchanged, including `kroxylicious_proxy_to_server_errors_total`.
-`kroxylicious_virtual_cluster_state` series now appear at startup rather than at the first transition.
-A dashboard that read an absent series as "starting" sees `initializing` instead.
+### Upgrading
 
-Pods become Ready later: when every gateway is bound and every cluster serves, instead of when the management port is bound.
-Pods report not Ready as soon as shutdown starts, where today they stay Ready until the management event loops stop.
-That changes little for a deleted pod, whose endpoint removal follows the deletion timestamp rather than the probe, but a stop that is not a deletion now leaves the `Services`.
-A cluster that ends `stopped` after a failed `reconfigure()` removes the pod from every `Service`, which today only an embedder can trigger, and later the controllers of design PR 117.
-The probe path requires an operand image that serves `/readyz`: with a `KROXYLICIOUS_IMAGE` override to an older proxy every new pod answers 404, stays not Ready, and stalls the rollout at its first replacement.
-The operator and the proxy ship together, and the release notes say the operand must carry this change.
-The `Services` are reconciled only once `DeploymentReadyCondition` is met, so a new `KafkaProxy` now gets them once every pod serves rather than once every pod has bound its management port.
+This proposal changes what Ready means, a change of behaviour to state plainly in the release notes and the documentation, not an additive one.
+Today a pod is Ready once its management port answers, whether or not the instance serves, and after the upgrade it is Ready only while the instance serves.
+An instance that serves is unaffected: the ones that change are still binding their gateways, shutting down, or have a virtual cluster that is not serving.
+A rollout therefore waits for each new pod to serve, and a pod that never does stalls it while the pods not yet replaced keep serving, which the Deployment reports through its `Progressing` condition.
+So the upgrade takes out of rotation only instances that were not serving, and a failure shows as a stalled rollout, not as an outage.
+
+The probe needs a proxy that serves `/readyz`: an older one answers 404, which a probe reads as not ready.
+The operator runs the proxy image it was released with unless `KROXYLICIOUS_IMAGE` overrides it, and a `KroxyliciousSidecarConfig` can override the sidecar's image through `spec.proxyImage`.
+With an override neither can know what the image serves, so each keeps the readiness probe on `/livez` and logs a warning naming the image and the probe path.
+Each moves to `/readyz` only through an explicit setting, whose name is left to the implementation.
+An operator upgraded ahead of a pinned proxy image therefore behaves as today, where it would otherwise create pods that never become Ready.
+
+Outside Kubernetes the same order applies by hand: upgrade every instance, then point the load balancer's health check at `/readyz`, because a check moved first reads 404 from every old instance and takes the whole pool out.
+The `Services` of a new `KafkaProxy` are reconciled only once `DeploymentReadyCondition` is met, so they now appear once every pod serves, not once every pod has bound its management port.
+
+### Mixed versions
+
+The new route and metrics are additive.
+An instance that predates this change does not serve `/readyz` and does not emit the new series, and `/livez` and every existing metric name, label set and value are unchanged, including `kroxylicious_proxy_to_server_errors_total`.
+A fleet can therefore run both versions while it is upgraded, and a query over `kroxylicious_proxy_ready` covers only the upgraded instances until it finishes.
+`kroxylicious_virtual_cluster_state` series now appear at startup, not at the first transition, so a dashboard that read an absent series as starting sees `initializing` instead.
+The new counter does not replace `kroxylicious_proxy_to_server_connections_total`, whose deprecation is design PR 154's.
 
 ## Future work
 
-A configurable aggregation rule, naming the clusters that must be serving or a minimum number, waits until deployment patterns show the strict verdict removing instances users would rather keep.
-Proposal 016 noted that the right aggregation may depend on the deployment model.
-A reload outcome counter for gateway TLS files belongs with extending the configuration identity to the files plugins read, since the same watcher would hash their content.
+**Readiness per zone.** Some deployments keep usages apart as separate virtual clusters, for example an administration zone and a production zone behind SNI gateways on one port.
+A load balancer that selects its backend by SNI could then take one zone out on an instance without the other.
+That check adds nothing until a virtual cluster can stop while the others serve, which design PR 117 would allow, and its key must keep cluster names off an unauthenticated surface.
+Until then one proxy fleet per zone gives independent readiness.
+
+**A configurable aggregation rule.** Naming the clusters that must be serving, or a minimum number, waits until deployment patterns show the strict verdict removing instances users would rather keep.
+
+**Gateway TLS reload outcome.** A counter for reloads of gateway TLS files belongs with extending the configuration identity to the files plugins read.
+
+**Exit status per startup stage.** A distinct status for an unusable configuration and for a listener that cannot be bound would tell a supervisor and a developer why an instance is dead without reading logs.
+It would let systemd skip a restart that cannot help, and refines how the entry point uses the non zero status of proposal 098.
 
 ## Rejected alternatives
 
@@ -252,13 +282,22 @@ Proposal 016 rejected `healthy` and `degraded` as lifecycle states for the same 
 ### An upstream reachability state or an active upstream probe
 
 Rejected because the proxy has no upstream connection a client did not drive and does not retry or fail over, so a reachability gauge would restate the last client driven attempt, stale on an idle instance.
-Probing the target cluster from the proxy would open connections with the virtual cluster's own TLS configuration, cost the Kafka brokers one connection per instance per tier, and prove nothing about the data path.
+Probing the target cluster from the proxy would cost the Kafka brokers a connection per instance and prove nothing about the data path.
 
 ### At least one virtual cluster serving as the instance verdict
 
-Rejected as the default because it claims readiness on behalf of clusters that are not serving.
+Proposal 016 named "all clusters must be serving" and "at least one cluster must not be stopped" as thresholds a probe could apply, and left the choice open because "per-cluster independence has value even when all clusters are failed".
+The looser one is rejected as the default because it claims readiness on behalf of clusters that are not serving.
 A client of the stopped cluster is routed there and refused, and the partially applied configuration stays invisible to the external layer.
 A configurable rule is Future work.
+
+### Detail on the endpoint
+
+An earlier draft answered 503 with one reason per line, naming each virtual cluster that was not serving and the class of its failure, and added `GET /readyz/virtual-clusters/<name>` for load balancers that route per virtual cluster.
+Proposal 016 also asks for a management endpoint returning the state of every virtual cluster.
+Rejected because nothing that routes reads a body, so the detail would sit on a surface without a consumer while metrics already have one.
+Cluster names do not belong on an unauthenticated endpoint either, the per cluster path let a caller tell a known name from an unknown one, and in the shipped binary its answer always equals `GET /readyz`.
+The StateSet carries every cluster's state, the logs carry the failure, and the per zone use case is kept under Future work.
 
 ### A readiness flag set at the end of startup
 
@@ -273,12 +312,7 @@ Liveness stays by absence, and a kubelet or Podman restart is reserved for a pro
 ### Health checks on the gateway ports
 
 Rejected because a TCP accept on a Kafka port proves only that the port is bound: a draining cluster accepts and closes, and a gateway with PROXY protocol `required` rejects a check without a header, with a WARN from `ProxyProtocolMessageHandler`.
-A PROXY LOCAL health check is logged at WARN as well, as proposal 147 describes, and the management port is the documented target.
-
-### A status document instead of a probe
-
-Proposal 016 asks for a management endpoint returning the state and failure reason of every virtual cluster.
-Deferred: `GET /readyz` is a probe with a short list of reasons, the StateSet carries every cluster's state, and a richer inspection endpoint can come later without touching the probe.
+The management port is the documented target, as proposal 147 says.
 
 ### Adding `curl` or a JVM based probe to the image
 
