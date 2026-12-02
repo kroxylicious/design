@@ -98,8 +98,10 @@ Failed connections are left to a follow-up proposal.
 
 Plain-text and TLS connections are both counted; plain-text connections have empty `tls_*` labels.
 
-Cardinality stays low.
-Label values come from configured names and from a small set of protocol, cipher suite and named group names.
+Cardinality is bounded but not necessarily small.
+Label values come from configured names and from the protocol, cipher suite and named group names the JDK can negotiate.
+With the default JDK 21 settings there are more than a hundred valid combinations of these for each gateway or target cluster, and several hundred if every supported setting is enabled.
+In practice a deployment sees far fewer, because clients use a limited number of libraries and configurations, but the number of series grows with that variety.
 As in the issue, the client address and the authenticated subject are deliberately left out of the metrics.
 The log line below provides them instead.
 
@@ -113,32 +115,37 @@ The `tls_named_group` label is always present, as is the `tlsNamedGroup` field o
 The proxy checks once, at startup, whether the running JDK provides this method:
 
 - If it does, the value is the negotiated named group, or `none` if the handshake negotiated no named group.
-- If it does not, the value is `unsupported`.
+- If it does not, the value is `not_available`.
 
-An explicit `unsupported` value is clearer in queries and aggregations than a missing label.
+An explicit `not_available` value is clearer in queries and aggregations than a missing label.
 For plain-text connections the label is empty, like the other `tls_*` labels.
 
 The named group is part of this design, but reading it is deferred.
-The first implementation can report `unsupported` for every connection; detecting the API and reporting the real group can be added later, by any contributor, without a new proposal.
+The first implementation can report `not_available` for every connection; detecting the API and reporting the real group can be added later, by any contributor, without a new proposal.
+This is tracked by [kroxylicious#5491](https://github.com/kroxylicious/kroxylicious/issues/5491).
 
 ### Identifying clients
 
 The metrics show that some connections use, say, TLS 1.2, but not which clients made them.
 For that, the proxy logs one line for every connection once it is established, whether or not it uses TLS:
 
-- Logger: `io.kroxylicious.proxy.connection`.
-- Level: `INFO`.
+- Logger: `kroxylicious.proxy.connection`.
+- Level: `INFO` by default, set explicitly for this logger in the proxy's default Log4j2 configuration, which otherwise only sets `INFO` for `io.kroxylicious`.
+  The level can be changed with the `KROXYLICIOUS_CONNECTION_LOG_LEVEL` environment variable; if that is not set, it follows `KROXYLICIOUS_APP_LOG_LEVEL`, like the rest of the proxy.
 - When: after the TLS handshake for a TLS connection, or as soon as the connection is established for a plain-text one.
 - Client side fields: `sessionId`, `virtualCluster`, `gateway`, `clientAddress`, and for TLS connections `clientCertificateSubject` (when the client presents a certificate), `tlsProtocol`, `tlsCipherSuite` and `tlsNamedGroup`.
 - Server side fields: `sessionId`, `virtualCluster`, `targetCluster`, `serverAddress`, and for TLS connections `tlsProtocol`, `tlsCipherSuite` and `tlsNamedGroup`.
 
 Using one logger for both kinds of connection keeps connection logging consistent; the TLS fields are simply absent when TLS is not used.
 
+The logger name deliberately does not look like a class name.
+It is a documented, user-facing name, so it should not change when code is refactored, and its form makes clear to anyone changing the code that the documentation depends on it.
+
 Examples, using the default text log format:
 
 ```
-INFO  io.kroxylicious.proxy.connection - Client connection established {clientAddress=10.0.4.17:51432, gateway=external, sessionId=7f3c..., tlsCipherSuite=TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, tlsNamedGroup=unsupported, tlsProtocol=TLSv1.2, virtualCluster=demo}
-INFO  io.kroxylicious.proxy.connection - Client connection established {clientAddress=10.0.7.3:40118, gateway=internal, sessionId=9a1e..., virtualCluster=demo}
+INFO  kroxylicious.proxy.connection - Client connection established {clientAddress=10.0.4.17:51432, gateway=external, sessionId=7f3c..., tlsCipherSuite=TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, tlsNamedGroup=not_available, tlsProtocol=TLSv1.2, virtualCluster=demo}
+INFO  kroxylicious.proxy.connection - Client connection established {clientAddress=10.0.7.3:40118, gateway=internal, sessionId=9a1e..., virtualCluster=demo}
 ```
 
 `clientAddress` is the client's own address: when the gateway uses the PROXY protocol, it is the source address reported by the load balancer, which the proxy receives at the start of the connection.
@@ -151,9 +158,9 @@ Metrics are usually kept for longer, and Kafka connections can stay open for wee
 Keeping these lines for longer, for example in their own file, reduces this gap.
 
 By default, the lines go to standard output with the other proxy logs, including on Kubernetes.
-On bare metal, setting the `KROXYLICIOUS_CONNECTION_LOG_FILE` environment variable writes them to that file instead, in the style of an nginx `access.log`.
+On bare metal, setting the `KROXYLICIOUS_CONNECTION_LOG_FILE` environment variable writes them to that file instead: a separate file, as nginx allows for its `access.log`, but in the proxy's normal log format (text or JSON).
 This works like the existing `KROXYLICIOUS_LOG_FORMAT` setting of the proxy's default Log4j2 configuration.
-Because the lines have their own logger, they can also be filtered or turned off without affecting other proxy logs.
+Because the lines have their own logger, they can also be filtered or turned off without affecting other proxy logs, for example with `KROXYLICIOUS_CONNECTION_LOG_LEVEL=OFF`, which also works on Kubernetes.
 
 Other details that identify a client only become known later in the connection.
 The `sessionId` field links the connection log line to the proxy's later log lines for the same connection, such as the SASL identity logged when a SASL filter is configured.
@@ -165,7 +172,7 @@ This proposal does not depend on it; the connection logging can be revised to fi
 
 ## Future extensions
 
-Once the project's minimum Java version provides `ExtendedSSLSession.getNamedGroup()`, the startup check can be removed and `unsupported` will no longer be reported.
+Once the project's minimum Java version provides `ExtendedSSLSession.getNamedGroup()`, the startup check can be removed and `not_available` will no longer be reported.
 
 Failed connections, and an `authentication` label, are left to a follow-up proposal.
 Failures happen at different stages (before the ClientHello, unknown SNI, TLS handshake, authentication), and each stage knows different labels.
@@ -176,13 +183,13 @@ The follow-up should reuse the label shape of the opened counters.
 - Unit tests for the new metrics and the connection log line, for both TLS and plain-text connections.
 - Integration tests that make TLS and plain-text connections, with known protocol and cipher suite settings on both sides, and check the reported metric values, labels and log fields.
 - Tests that the deprecated connection counters keep working until they are removed.
-- Named group tests check for `unsupported` on JDKs without the API, and for the negotiated group on JDKs that provide it.
+- Named group tests check for `not_available` on JDKs without the API, and for the negotiated group on JDKs that provide it.
 
 ## Affected/not affected projects
 
 **Affected:**
 
-- `kroxylicious` proxy runtime: the two opened-connection counters, the deprecation of the existing connection counters, the connection log line, and the opt-in log file setting in the default Log4j2 configuration.
+- `kroxylicious` proxy runtime: the two opened-connection counters, the deprecation of the existing connection counters, the connection log line, and the opt-in log file setting and the connection logger's level in the default Log4j2 configuration.
 - Proxy documentation: the metrics reference, including the deprecation, and how to find the clients behind a metric using the log line.
 
 **Not affected:**
@@ -194,14 +201,14 @@ The follow-up should reuse the label shape of the opened counters.
 
 ## Compatibility
 
-The new counters, the log line and the optional logging environment variable are additive, and there are no proxy configuration changes.
+The new counters, the log line and the optional logging environment variables are additive, and there are no proxy configuration changes.
 
 The existing `kroxylicious_client_to_proxy_connections_total` and `kroxylicious_proxy_to_server_connections_total` counters are deprecated.
 They keep working unchanged, are documented as deprecated, and will be removed in a later release.
 Users should move dashboards and alerts to the opened counters before then.
 The new counters differ in two ways: they count established connections rather than attempts, and they have no `node_id` label.
 Per-broker visibility remains available from the `..._active_connections` gauges.
-The `tls_named_group` label is always present; its value is `unsupported` until the proxy runs on a JDK that provides the API and the named group is implemented.
+The `tls_named_group` label is always present; its value is `not_available` until the proxy runs on a JDK that provides the API and the named group is implemented.
 
 ## Rejected alternatives
 
@@ -261,8 +268,8 @@ Bare-metal users can opt in to a separate file instead.
 
 ### Omitting `tls_named_group` when the JDK lacks the API
 
-This would avoid a label whose value is `unsupported` on every runtime the project supports today.
-It was rejected because a missing label shows up as an empty value in aggregations, and the metric's labels would then differ between JDKs; an explicit `unsupported` is clearer.
+This would avoid a label whose value is `not_available` on every runtime the project supports today.
+It was rejected because a missing label shows up as an empty value in aggregations, and the metric's labels would then differ between JDKs; an explicit `not_available` is clearer.
 
 ### Other ways to get the named group on Java 21
 
