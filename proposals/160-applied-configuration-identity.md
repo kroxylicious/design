@@ -37,7 +37,8 @@ The three proposals share one worked example.
 A bank runs the producing and consuming applications and a proxy tier (tier A) in its own Kubernetes cluster, managed by the operator.
 A brokerage runs the Kafka brokers and a proxy tier (tier B) on Podman hosts managed with Ansible, behind HAProxy in TCP mode.
 Neither organisation can reach the other's platform, management ports or Prometheus: only Kafka traffic to the address the brokerage publishes crosses the boundary.
-The identity is scraped inside each domain and compared where the scrapes are collated, within a tier, and because it travels wherever metrics go it must never carry a secret.
+So the identity is scoped to a tier: each organisation scrapes it from its own instances with its own Prometheus and compares it there.
+Because it travels wherever metrics go, it must never carry a secret.
 
 The severity of divergence depends on what the configuration does.
 For traffic management configuration, such as an advertised address pattern or a connect timeout, a rolling change is eventual consistency, because Kafka clients retry and reconnect on their own.
