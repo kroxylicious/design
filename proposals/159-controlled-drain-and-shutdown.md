@@ -3,7 +3,7 @@
 Today a stop signal makes the proxy unbind its gateway ports at once, and nothing lets an administrator take an instance out of a pool without stopping it.
 This proposal orders the shutdown as not ready, hold, unbind, bounded drain, exit, and adds the instance states `cordoned` and `draining` with opt-in `POST /admin/cordon`, `POST /admin/uncordon` and `POST /admin/drain`.
 It reuses the per connection draining of [proposal 016](./016-virtual-cluster-lifecycle.md) and [proposal 083](./083-hot-reload-feature.md) unchanged, with one model for Kubernetes and for Podman hosts behind HAProxy.
-It is one of three proposals that answer the discussion on [kroxylicious#4705](https://github.com/kroxylicious/kroxylicious/issues/4705): the readiness verdict that carries the new states is defined in [design#158](https://github.com/kroxylicious/design/pull/158) and the applied configuration identity in [design#160](https://github.com/kroxylicious/design/pull/160).
+It is one of three proposals that answer the discussion on [kroxylicious#4705](https://github.com/kroxylicious/kroxylicious/issues/4705): the readiness verdict that carries the new states is defined in [design#158](https://github.com/kroxylicious/design/pull/158) and the configuration identity in [design#160](https://github.com/kroxylicious/design/pull/160).
 
 ## Current situation
 
@@ -71,7 +71,7 @@ Cordon, drain and shutdown nest from weakest to strongest.
 
 Cordon changes nothing but the readiness verdict: it lets the external layer stop sending new connections before anything else happens, and uncordon returns the instance to `serving`.
 The state lives in memory only, so a replaced instance starts `serving` once `STARTED`.
-design#160 therefore drains, not only cordons, every old instance before the first new one serves a payload transforming change.
+A change to a payload transforming filter, the case design#160 describes, therefore needs every old instance drained, not only cordoned, before the first new one serves.
 
 Drain holds for `drain.notReadyDelay` while still serving, then closes every connection.
 The ports stay bound and a connection that arrives during the drain is accepted and closed at once, as during a hot reload drain today, so uncordon resumes service without rebinding (see Rejected alternatives).
@@ -144,7 +144,7 @@ Three failed probes a second apart mark the pod not ready inside the hold.
 With defaults the grace period is `notReadyDelay` plus the largest `drainTimeout` plus the larger `shutdownTimeout` plus the registry close, 5 + 10 + 15 + 15 = 45 seconds, and at least that when any term is raised.
 The operator derives the sum from the configured values, and no `preStop` hook is needed, because the proxy holds itself.
 The operator does not enable `management.endpoints.admin` in this proposal, so no cordon exists for operator managed pods until the CRD toggle under Future work lands, and a pod leaves a Service only by failing its readiness probe or by deletion.
-Until then the Kubernetes way to avoid the overlap window of design#160 is to set `spec.replicas` to zero around the change, or a `Recreate` strategy once a proposal exposes one.
+Until then the Kubernetes way to avoid a window in which two configurations serve, which design#160 detects, is to set `spec.replicas` to zero around the change, or a `Recreate` strategy once a proposal exposes one.
 
 ### Podman, systemd and HAProxy: the brokerage's tier B
 
@@ -152,7 +152,7 @@ HAProxy reads tier B's readiness on the management port, which stays internal to
 The backend is the one in design#158, `option httpchk GET /readyz` with `check port 9190 inter 2s fall 2 rise 2` on its `default-server` line.
 With these values a server that answers 503 promptly is DOWN within four seconds of going not ready, so the brokerage sets `drain.notReadyDelay: 5s` in tier B's configuration, the floor.
 `on-marked-down shutdown-sessions` must not be set, because it would reset every Kafka connection the moment the server goes DOWN.
-`set server kafka/b2 state drain` on the HAProxy runtime API is the load balancer side of cordon, and `state maint` before the stop with `state ready` after the identity check of design#160 is the hold that outlives a restart.
+`set server kafka/b2 state drain` on the HAProxy runtime API is the load balancer side of cordon, and `state maint` before the stop with `state ready` once the new instance reports the expected identity of design#160 is the hold that outlives a restart.
 `podman stop` sends SIGTERM and SIGKILLs after its timeout, 10 seconds by default, shorter than today's worst case.
 The stop timeout must cover the same sum as the Kubernetes grace period: `podman stop -t 45`, `--stop-timeout 45` on `podman run`, `stop_grace_period: 45s` in a compose file or `StopTimeout=45` in a Quadlet unit.
 `systemctl stop` of the unit is the systemd form of the stop step, and the unit's `TimeoutStopSec=` must leave room for `StopTimeout=`, otherwise systemd kills the stop command before the drain has finished.
@@ -182,7 +182,8 @@ The Podman equivalent of a Deployment rolling update is a play with `serial: 1`:
 
 The explicit `podman stop -t 45` precedes the recreate because a container created before this change carries Podman's default of 10 seconds, and the timeout only matters for a stop that arrives mid drain.
 The play reads status codes only: it repeats `POST /admin/drain` until it answers 200, then `GET /readyz` until the new instance answers 200.
-The identity check of design#160 follows before the next host, and the loop works because every tier B instance advertises the HAProxy address, so clients that reconnect during the drain land on another host.
+Before the next host the play reads the identity of design#160 from `GET /metrics` and checks that it carries the revision the play stamped.
+The loop works because every tier B instance advertises the HAProxy address, so clients that reconnect during the drain land on another host.
 While host `b2` drains, tier A sees `server_closed` on the upstream connections that ran through it, closes the matching client connections, and the applications reconnect through tier A.
 The bank sees one reconnect per affected client connection plus a few retried sends for requests tier A had written after `b2` stopped reading, never zero loss.
 A rise in `kroxylicious_client_to_proxy_disconnects_total{cause="server_closed"}` on tier A during a tier B rollout is therefore expected, not a fault, and no coordination crosses the boundary.
