@@ -1,7 +1,8 @@
 # 160 - Applied configuration identity
 
 Today a proxy instance cannot say which configuration it runs, so a fleet cannot tell whether its instances agree, and a half applied hot reload is visible only to its caller and in metrics and logs.
-This proposal adds an identity for the configuration each instance applies, a digest of a canonical form plus an optional revision, exposed as two info metrics and in a log line.
+This proposal adds an identity for a configuration, a digest of a canonical form plus an optional revision.
+Each instance reports two, one for the configuration it was last given and one for the configuration it serves, as two info metrics and in a log line.
 It is one of three proposals answering the discussion on [kroxylicious#4705](https://github.com/kroxylicious/kroxylicious/issues/4705), next to readiness and health signalling ([design#158](https://github.com/kroxylicious/design/pull/158)) and controlled drain and shutdown ([design#159](https://github.com/kroxylicious/design/pull/159)).
 Receiving configuration, by push or by pull, stays with controllers under the SPI of design PR https://github.com/kroxylicious/design/pull/117 and is Future work, because the identity lets either be verified.
 
@@ -66,14 +67,16 @@ A reconfigure rejected before any change, for a static difference or a concurren
 The applied configuration needs no new bookkeeping: it is the intended configuration minus every `virtualClusters` entry whose cluster is not `serving`, with everything else unchanged, including the static sections.
 A serving cluster always runs its section of the intended configuration, because any difference in it or in a definition it reaches would have made the change detectors replace it.
 A cluster whose add or replace failed is not serving and contributes nothing.
+The intended and the applied configuration each have their own identity, so an instance reports two digests, computed in the same way.
 After a successful reconfigure the two are equal, after a partial failure they differ until someone acts, because proposal 083 never retries a failed cluster until its section changes.
+In the shipped binary nothing reconfigures at runtime, so the two are always equal once the instance has started, and the distinction is forward looking: it shows a partially applied reconfigure once a controller of design PR 117 exists.
 Whenever applied differs from intended the instance is not ready under design#158, whose verdict requires every cluster of the intended configuration to be serving.
 The converse does not hold: a cordoned, draining or stopping instance is not ready with equal identities, and `kroxylicious_proxy_state` says which.
 Both identities are evaluated at the end of startup and each time a reconfigure is committed, never on read, so neither the shutdown drain nor an administrative drain moves them.
 
 ### Digest and revision
 
-The digest is `sha256:` followed by the lower case hexadecimal SHA-256 of a canonical form computed over the parsed `Configuration`, never over the bytes of a file.
+A digest is `sha256:` followed by the lower case hexadecimal SHA-256 of a canonical form computed over a parsed `Configuration`, the intended one or the applied one, never over the bytes of a file.
 Whatever the change detectors of proposal 083 treat as equal shares a digest, so layout, comments and the spellings below do not matter.
 The canonical form is the mapper's JSON tree of the record, normalised as follows.
 
@@ -104,10 +107,10 @@ management:
 The revision is not part of the digest input: the digest identifies the content, the revision the delivery.
 A byte identical configuration therefore has one digest in every Kubernetes cluster and on every host, whatever was stamped.
 `metadata` is carried, not compared: `StaticSectionDiffer` excludes it, since a new key is static by default and every stamped delivery would otherwise be rejected, and no change detector reads it.
-A reconfigure that differs only in the revision therefore applies nothing, counts as a `success` like any other no-op, and replaces both series with the new `revision` label and unchanged digests.
+A reconfigure that differs only in the revision therefore applies nothing, counts as a `success` like any other no-op, and both identities take the new revision with unchanged digests.
 The key does not collide with design PR https://github.com/kroxylicious/design/pull/96, which adds `version` at the top level.
 Under design PR 117 `metadata` travels in the `Snapshot`, and the identities still move only when a reconfigure is committed.
-A plugin configuration that cannot be serialised does not stop startup: both digests read `unavailable` and a WARN line says why.
+A plugin configuration that cannot be serialised does not stop startup: the intended and the applied digest then read `unavailable`, and a WARN line says why.
 
 ### Exposure
 
@@ -253,6 +256,11 @@ Whichever is built, its security model is part of its proposal, and both read th
 
 An earlier draft added `GET /configz`, returning both digests and the revision as text.
 Rejected for the reason design#158 gives for its own endpoints: nothing that routes traffic reads it, and the metrics already have a consumer, so the play and a person on the host read `GET /metrics`.
+
+### One identity instead of two
+
+Reporting only the applied identity would be enough for the fleet comparison, and design#158 already reports an instance that could not apply its configuration as not ready.
+The intended identity is kept because nothing outside the proxy can compute a digest, so it is the only way to read which digest the instance was aiming for, and to tell "not applied yet" from "applied something else".
 
 ### A digest of the file bytes
 
