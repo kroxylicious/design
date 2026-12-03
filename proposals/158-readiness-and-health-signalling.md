@@ -4,7 +4,7 @@ Today the proxy's only health signal is `GET /livez`, which answers 200 from the
 A probe on it cannot tell a starting, draining or broken instance from a serving one.
 This proposal adds a readiness verdict computed from the lifecycle state machines, failing closed, as the status code of `GET /readyz` and as the metric `kroxylicious_proxy_ready`, and keeps the detail behind the verdict on metrics.
 It lists the health facts the proxy exports and the gaps, adds the instance state and a failed upstream connection counter, and moves the Kubernetes readiness probes to `/readyz`.
-It is one of three proposals answering the discussion on [kroxylicious#4705](https://github.com/kroxylicious/kroxylicious/issues/4705): the controlled drain ([design#159](https://github.com/kroxylicious/design/pull/159)) adds the instance states readiness needs while an instance is replaced, and the applied configuration identity ([design#160](https://github.com/kroxylicious/design/pull/160)) relies on this verdict to fail closed.
+It is one of three proposals answering the discussion on [kroxylicious#4705](https://github.com/kroxylicious/kroxylicious/issues/4705): the controlled drain ([design#159](https://github.com/kroxylicious/design/pull/159)) adds the instance states readiness needs while an instance is replaced, and the configuration identity ([design#160](https://github.com/kroxylicious/design/pull/160)) names the configuration an instance runs, while this verdict says whether the instance serves every virtual cluster of it.
 
 ## Current situation
 
@@ -90,14 +90,14 @@ An instance is ready when all of the following hold:
 On its own this proposal reports `stopping` from the `shutdown()` call until the management server goes, so the 503 is observable through the whole drain.
 Once the drain proposal lands, `draining` covers its hold, the unbind and the drain, and `stopping` the Netty shutdown and registry close, so the not ready span does not change.
 
-The configured virtual clusters are those of the intended configuration, which the identity proposal defines.
+The configured virtual clusters are those of the last configuration the instance accepted, the one the identity proposal reports.
 When that set changes at runtime, a cluster being removed or replaced counts as not serving until the change is committed, a newly added one counts only once committed, and a removed one no longer counts.
 Upstream reachability, error rates and throughput never enter the verdict.
 
 The third condition is strict.
 Pod readiness is binary and pod wide, so an instance level rule has to be chosen, and the strict one never claims readiness for a cluster that is not serving.
 The cost is blast radius: one cluster that cannot serve takes the instance out for the clusters that could, and a replaced cluster takes it out for its drain and restart.
-The identity proposal relies on the strict rule, because taking the instance out of rotation is what makes a partially applied configuration visible.
+The identity proposal composes with the strict rule: an instance that does not serve every virtual cluster of the configuration it reports is not ready, which is what makes a partially applied configuration visible.
 Looser thresholds are discussed under Rejected alternatives.
 
 Computing the verdict needs two things the runtime does not offer today: the management server must be able to read the proxy and virtual cluster lifecycles, and the reload orchestrator must expose the configuration it last committed, which it keeps private.
@@ -268,7 +268,7 @@ Until then one proxy fleet per zone gives independent readiness.
 
 **A configurable aggregation rule.** Naming the clusters that must be serving, or a minimum number, waits until deployment patterns show the strict verdict removing instances users would rather keep.
 
-**Gateway TLS reload outcome.** A counter for reloads of gateway TLS files belongs with extending the configuration identity to the files plugins read.
+**Gateway TLS reload outcome.** A counter for reloads of gateway TLS files is left for later: the identity proposal keeps the files a configuration points at outside the identity, so a change in them needs a signal of its own.
 
 **Exit status per startup stage.** A distinct status for an unusable configuration and for a listener that cannot be bound would tell a supervisor and a developer why an instance is dead without reading logs.
 It would let systemd skip a restart that cannot help, and refines how the entry point uses the non zero status of proposal 098.
